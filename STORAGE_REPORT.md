@@ -1,5 +1,19 @@
 # D 盘迁移与存储报告
 
+## 2.1 增量位置
+
+2.1 使用原 `D:\MusicStudio` 工作盘和 `http://127.0.0.1:17626/`。原迁移结论、Git bundle 和 C 盘回退项目见下方历史记录。
+
+| 内容 | 位置与说明 |
+| --- | --- |
+| 新采样 | `D:\MusicStudio\assets\samples\studio21`，31 个 WAV，19,289,816 字节。加上原钢琴的 11 个 MP3，总计 20,086,913 字节。42 个文件均通过离线 SHA-256 校验 |
+| 验收产物 | `D:\MusicStudio\exports\quality-2.1` 共 103 个文件，含 40 份 WAV、22 份 MIDI、22 个可恢复工程、4 个 AI 包和测量、发布记录 |
+| 对照工程 | 已追加 4 个 `quality-21-...` 项目及各自两份修订。原 Demo 的路径、字节校验值与活动工程指针保持原值 |
+| 测试数据 | 验收渲染使用 `D:\MusicStudio\caches\test\quality-...` 隔离工程与临时导出，生产目录只接收验收产物及显式发布的比较副本 |
+| 回退副本 | `D:\MusicStudio\backups\runtime-v2.0.0` 含旧源码与其正式构建，`studio-source-v2.0.0.zip` 含旧 Git 标签的源码快照。`midi-sketch-v21.bundle` 保存 2.1 的 Git 历史 |
+
+正式工程仍按 `projects\my-songs\<id>\revisions` 追加。前台可审核 CLI 新修订、试听、接受、保留副本和恢复历史。17626 已使用 D 盘启动器在后台启动 2.1，健康检查、首页和样本请求返回成功。本次实测产物、资源体积、旧 Demo 批次哈希和回退点见 [2.1 验收报告](QUALITY_21_REPORT.md)。
+
 ## 核查结果
 
 原工作区是 `C:\Users\Sichang Yang\OneDrive\文档\ChatGPT\LLM学习\MIDI Sketch Studio`。发现的是 React/TypeScript/Vite 项目，使用 Web MIDI、Tone 工作线程时钟、Web Audio 乐器与离线 WAV、@tonejs/midi 及 midi-file、Dexie 和 IndexedDB。V1 提供音符编辑、录制、混音和文件导出。开始时 Git 工作树干净，`v1.0.0` 指向 `bbce307`。在运行的 17626 服务来自原 C 盘项目的 `scripts\serve.mjs`，无头 Edge 重新验证了四轨及可见钢琴卷帘。D 盘可写，审计时有 420,682,854,400 字节可用空间（约 392 GiB）。

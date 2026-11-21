@@ -12,7 +12,7 @@ node scripts/studio-control.mjs preview <工程ID> 'D:\MusicStudio\tools\style-p
 node scripts/studio-control.mjs apply <工程ID> 'D:\MusicStudio\tools\style-plan.json' --base <所预览的基准修订>
 ```
 
-局部生成使用 `--role bass --from 9 --to 16`。小节从 1 开始并包含结束小节。锁定轨和原始手录素材受保护。原始音符的实际改写需要另外明确指定 `--allow-replace yes`，锁定轨仍须在工作台单独解锁。在工程菜单选择 **从磁盘刷新** 即可看到 Codex 已提交的修改。
+局部生成使用 `--role bass --from 9 --to 16`。小节从 1 开始并包含结束小节。锁定轨和原始手录素材受保护。原始音符的实际改写需要另外明确指定 `--allow-replace yes`，锁定轨仍须在工作台单独解锁。Codex 提交后的差异在 **磁盘修订** 中评审，可使用 **从磁盘刷新** 立即检查。
 
 Codex 或其他本机工具可以读取工作室工程，预览一份 JSON 改动，再写入指定工程的新修订。界面与命令行共用 `D:\MusicStudio\projects\my-songs` 的修订。命令行无需浏览器、网络服务或账号。
 
@@ -50,7 +50,7 @@ node scripts/studio-control.mjs preview my-project 'D:\MusicStudio\projects\pian
 node scripts/studio-control.mjs apply my-project 'D:\MusicStudio\projects\piano-space-edit.json' --base 7
 ```
 
-预览只显示差异。应用时校验工程标识和修订，并保留上一版。若有其他窗口或命令行已提交更新，重新 `inspect` 后重新准备补丁。界面里重新打开或刷新刚修改的工程即可读取最新版本。
+预览只显示差异。应用时校验工程标识和修订，并保留上一版。若有其他窗口或命令行已提交更新，重新 `inspect` 后重新准备补丁。已打开的界面显示待评审修订，接受后采用磁盘版。
 
 | 操作 | 参数 |
 | --- | --- |
@@ -72,3 +72,12 @@ node scripts/studio-control.mjs undo my-project --base 9 --to 6
 ```
 
 `import` 仅写入明确指定的全新标识，完整保留音轨、音符、效果与锁定状态。撤销默认使用上一修订，也可用 `--to` 选择较早版本。撤销写入新修订并保留历史，也会检查锁定音轨。
+
+## 在界面审核 2.1 修订
+
+1. 使用 CLI 预览并提交新版本。工作台前台大约每 2.2 秒检查一次，也会在窗口重新获得焦点时检查。
+2. 打开 **磁盘修订** 查看差异，点击 **试听新修订** 播放候选，同时保留当前草稿。接受才切换工程版本。
+3. 选择 **接受磁盘修订**。若有未保存编辑，先用 **保留我的版本为副本**。副本写到新的工程标识，原工程的历史可继续打开。
+4. 从 **历史记录** 选择要恢复的修订，再按 **恢复修订为新版本**。恢复追加新修订，已有历史可继续追溯。
+
+录音、保存、待评审版本或另一处新修改会触发相应保护。最新状态以磁盘修订号为准。命令行仍以工程标识、基准修订和参数校验约束写入。软件桥接及人工验收见 [2.1 验收报告](QUALITY_21_REPORT.md)。
