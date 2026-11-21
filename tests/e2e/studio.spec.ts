@@ -1,8 +1,12 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
+import { studioPaths } from '../../scripts/paths.mjs';
+import type { Project } from '../../src/project/model';
 
 const { Midi } = createRequire(import.meta.url)('@tonejs/midi') as typeof import('@tonejs/midi');
+const exportRoot = path.join(studioPaths().root, 'caches', 'test');
 
 type SimulatedMidi = Window & {
   studioMidi: { emit: (id: string, bytes: number[]) => void; state: (id: string, online: boolean) => void };
@@ -13,16 +17,44 @@ async function start(page: Page) {
   await expect(page.getByRole('heading', { name: 'MIDI Sketch Studio' })).toBeVisible();
   const guide = page.getByRole('button', { name: '关闭新手引导' });
   if (await guide.isVisible()) await guide.click();
+  await page.getByLabel('项目菜单', { exact: true }).click();
+  await button(page, '新建工程').click();
+  await expect(page.getByText('已新建本地工程', { exact: true })).toBeVisible();
+  const compose = button(page, 'Compose · 编曲');
+  if (await compose.getAttribute('aria-pressed') !== 'true') await compose.click();
 }
 
 function button(page: Page, name: string) {
   return page.getByRole('button', { name, exact: true });
 }
 
-async function exportFile(page: Page, label: string) {
+async function exportFile(page: Page, label: string, prefix: string) {
   await page.getByLabel('导出菜单', { exact: true }).click();
-  const [result] = await Promise.all([page.waitForEvent('download'), button(page, label).click()]);
-  return result;
+  await button(page, label).click();
+  const escaped = prefix.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');
+  const status = page.getByRole('status').filter({ hasText: new RegExp('^' + escaped) });
+  await expect(status).toBeVisible({ timeout: 25_000 });
+  const message = await status.textContent();
+  const file = message?.split('\n')[0].slice(prefix.length).trim() || '';
+  const relative = path.relative(exportRoot, file);
+  expect(path.isAbsolute(file)).toBe(true);
+  expect(relative.split(path.sep)[0]).toMatch(/^playwright-[\da-f-]{36}$/i);
+  expect(relative.split(path.sep)).toContain('exports');
+  return { file, message };
+}
+
+function inspectWav(pcm: Buffer) {
+  expect(pcm.toString('ascii', 0, 4)).toBe('RIFF');
+  expect(pcm.toString('ascii', 8, 12)).toBe('WAVE');
+  expect(pcm.readUInt16LE(22)).toBe(2);
+  expect(pcm.readUInt32LE(24)).toBe(44100);
+  expect(pcm.readUInt16LE(34)).toBe(16);
+  expect(pcm.readUInt32LE(40)).toBe(pcm.length - 44);
+  let peak = 0;
+  for (let offset = 44; offset < pcm.length; offset += 2) peak = Math.max(peak, Math.abs(pcm.readInt16LE(offset)));
+  expect(peak).toBeGreaterThan(160);
+  expect(peak).toBeLessThan(32767);
+  return (pcm.length - 44) / 4;
 }
 
 test('simulated SMK25 selection, capture, sustain and reconnect', async ({ page }) => {
@@ -52,6 +84,13 @@ test('simulated SMK25 selection, capture, sustain and reconnect', async ({ page 
   await button(page, '连接 MIDI').click();
   await expect(page.getByLabel('输入设备')).toHaveValue('main');
   await expect(page.getByText('已连接 SMK25', { exact: true })).toBeVisible();
+  await page.getByText('MIDI Learn', { exact: true }).click();
+  await page.getByLabel('MIDI 学习目标').selectOption('master-volume');
+  await button(page, '开始绑定').click();
+  await page.evaluate(() => (window as unknown as SimulatedMidi).studioMidi.emit('main', [0xb0, 74, 101]));
+  await expect(page.getByText('已将收到的 MIDI 控件绑定到 master-volume', { exact: true })).toBeVisible();
+  await page.evaluate(() => (window as unknown as SimulatedMidi).studioMidi.emit('main', [0xb0, 74, 64]));
+  await expect(page.getByRole('slider', { name: '主音量', exact: true })).toHaveValue('50');
   await button(page, '预备拍').click();
   await button(page, '录制').click();
   await expect(button(page, '结束录制')).toBeVisible();
@@ -134,8 +173,11 @@ test('record, drag, resize, mix, restore and export a real WAV in Edge', async (
   await button(page, '暂停').click();
   await expect(button(page, '播放')).toBeVisible();
   await button(page, '停止').click();
+  await expect(page.getByText('已保存到工作盘', { exact: true })).toBeVisible();
   await page.reload();
   await expect(page.getByRole('heading', { name: 'MIDI Sketch Studio' })).toBeVisible();
+  const compose = button(page, 'Compose · 编曲');
+  if (await compose.getAttribute('aria-pressed') !== 'true') await compose.click();
   await expect(page.getByTestId('track-button')).toHaveCount(5);
   await expect(volume).toHaveValue('79');
   await expect(page.getByTestId('piano-note')).toHaveAttribute('data-velocity', '81');
@@ -143,30 +185,30 @@ test('record, drag, resize, mix, restore and export a real WAV in Edge', async (
   await expect(page.getByLabel('轨道音色', { exact: true })).toHaveValue('electric');
   await expect(page.getByTestId('piano-note')).toHaveAttribute('data-pitch', '64');
 
-  const midi = await exportFile(page, '导出 MIDI');
-  const bytes = await readFile(await midi.path());
+  const midi = await exportFile(page, '导出 MIDI', '已导出 MIDI · ');
+  const bytes = await readFile(midi.file);
   const decoded = new Midi(bytes);
   expect(decoded.tracks.flatMap(track => track.notes.map(item => item.midi)).sort()).toEqual([61, 64]);
   expect(decoded.header.tempos[0].bpm).toBeCloseTo(110, 2);
-  const wav = await exportFile(page, '导出 WAV');
-  const pcm = await readFile(await wav.path());
-  expect(pcm.toString('ascii', 0, 4)).toBe('RIFF');
-  expect(pcm.toString('ascii', 8, 12)).toBe('WAVE');
-  expect(pcm.readUInt16LE(22)).toBe(2);
-  expect(pcm.readUInt32LE(24)).toBe(44100);
-  expect(pcm.readUInt16LE(34)).toBe(16);
-  expect(pcm.readUInt32LE(40)).toBe(pcm.length - 44);
-  let peak = 0;
-  for (let offset = 44; offset < pcm.length; offset += 2) peak = Math.max(peak, Math.abs(pcm.readInt16LE(offset)));
-  expect(peak).toBeGreaterThan(160);
-  expect(peak).toBeLessThan(32767);
+  const wav = await exportFile(page, '导出 WAV', '已导出 WAV · ');
+  expect(wav.message).toMatch(/峰值 -?[\d.]+ dBFS/);
+  const frames = inspectWav(await readFile(wav.file));
 
-  const backup = await exportFile(page, '备份工程');
+  const stems = await exportFile(page, '保存分轨 WAV', '已导出 2 个分轨 · ');
+  const folder = path.dirname(stems.file);
+  const stemName = path.basename(stems.file);
+  const stemProject = stemName.match(/^(.+?) - 01 - /)?.[1];
+  expect(stemProject).toBeTruthy();
+  const stemFiles = (await readdir(folder)).filter(file => file.startsWith(stemProject + ' - ') && file.endsWith('.wav'));
+  expect(stemFiles).toHaveLength(2);
+  for (const file of stemFiles) expect(inspectWav(await readFile(path.join(folder, file)))).toBe(frames);
+
+  const backup = await exportFile(page, '备份工程', '已备份工程 · ');
   const fileInput = page.getByLabel('导入文件选择器', { exact: true });
   await fileInput.setInputFiles({ name: 'Round trip.mid', mimeType: 'audio/midi', buffer: bytes });
   await expect(page.getByText(/已导入 Round trip\.mid/)).toBeVisible();
   await expect(page.getByTestId('piano-note')).toHaveAttribute('data-pitch', '61');
-  await fileInput.setInputFiles({ name: 'Backup.msketch', mimeType: 'application/json', buffer: await readFile(await backup.path()) });
+  await fileInput.setInputFiles({ name: 'Backup.msketch', mimeType: 'application/json', buffer: await readFile(backup.file) });
   await expect(page.getByText('已从备份打开工程', { exact: true })).toBeVisible();
   await expect(page.getByTestId('track-button')).toHaveCount(5);
   expect(uncaught).toEqual([]);
@@ -174,7 +216,7 @@ test('record, drag, resize, mix, restore and export a real WAV in Edge', async (
 
 test('desktop and narrow layouts preserve access to main controls', async ({ page }) => {
   await start(page);
-  for (const [width, height] of [[1440, 900], [1366, 768], [560, 800]]) {
+  for (const [width, height] of [[1920, 1080], [1440, 900], [1366, 768], [560, 800]]) {
     await page.setViewportSize({ width, height });
     await expect(button(page, '录制')).toBeVisible();
     await expect(page.getByRole('region', { name: '钢琴卷帘' })).toBeVisible();
@@ -213,7 +255,7 @@ test('genre sound profiles, editable accompaniment and project library', async (
   await expect(page.getByLabel('轨道音色', { exact: true })).toHaveValue('electric');
 });
 
-test('local piano samples load and the real-time output meter receives audio', async ({ page }) => {
+test('local piano samples load and a held screen note drives the real-time meter', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('console', record => {
@@ -222,10 +264,6 @@ test('local piano samples load and the real-time output meter receives audio', a
   await start(page);
   const sample = page.waitForResponse(response => response.url().endsWith('/sounds/grand/C4.mp3'));
   await button(page, '测试声音').click();
-  const meter = page.locator('.master .peak-meter span');
-  await expect.poll(async () => meter.evaluate(node => {
-    return Number(/scaleX\(([\d.]+)\)/.exec((node as HTMLElement).style.transform)?.[1] || 0);
-  }), { intervals: [20, 40, 60, 80] }).toBeGreaterThan(.03);
   const local = await sample;
   expect(local.ok()).toBe(true);
   const rendered = await page.evaluate(async () => {
@@ -234,5 +272,88 @@ test('local piano samples load and the real-time output meter receives audio', a
     return (await offline.decodeAudioData(await response.arrayBuffer())).length;
   });
   expect(rendered).toBeGreaterThan(44_100);
+
+  // A sustained patch avoids relying on the short audition signal being visible
+  // during a polling window when the browser or CPU is busy.
+  await page.getByLabel('轨道音色', { exact: true }).selectOption('pad');
+  await button(page, '屏幕琴键').click();
+  await page.getByTestId('screen-key-60').hover();
+  await page.mouse.down();
+  try {
+    const meter = page.locator('.master .peak-meter span');
+    await expect.poll(async () => meter.evaluate(node => {
+      return Number(/scaleX\(([\d.]+)\)/.exec((node as HTMLElement).style.transform)?.[1] || 0);
+    }), { intervals: [50, 100, 150, 250] }).toBeGreaterThan(.03);
+  } finally {
+    await page.mouse.up();
+  }
   expect(errors).toEqual([]);
+});
+
+test('Music Director opens distinct editable original demos and saves their recipes', async ({ page }) => {
+  await start(page);
+  await button(page, 'Music Director').click();
+  const director = page.getByRole('complementary', { name: 'Music Director', exact: true });
+  await expect(director).toBeVisible();
+  await director.getByRole('button', { name: 'Dreamy Post-Punk Demo', exact: true }).click();
+  await expect(page.getByText('已打开可编辑的原创示例。', { exact: true })).toBeVisible();
+  const dreamyFile = await exportFile(page, '备份工程', '已备份工程 · ');
+  const dreamy = JSON.parse(await readFile(dreamyFile.file, 'utf8')) as Project;
+  expect(dreamy.director?.spec.genre).toBe('Post-Punk');
+  const dreamyTracks = dreamy.tracks.filter(track => track.notes.length);
+  expect(dreamyTracks.length).toBeGreaterThanOrEqual(5);
+  expect(dreamyTracks.map(track => track.preset)).toEqual(expect.arrayContaining(['chorus-guitar', 'fuzz-guitar']));
+
+  await director.getByRole('button', { name: 'Jazz Trio Demo', exact: true }).click();
+  await expect(page.getByText('已打开可编辑的原创示例。', { exact: true })).toBeVisible();
+  const jazzFile = await exportFile(page, '备份工程', '已备份工程 · ');
+  const jazz = JSON.parse(await readFile(jazzFile.file, 'utf8')) as Project;
+  expect(jazz.id).not.toBe(dreamy.id);
+  expect(jazz.director?.spec.genre).toBe('Jazz Trio');
+  const jazzTracks = jazz.tracks.filter(track => track.notes.length);
+  expect(jazzTracks.map(track => track.instrument)).toEqual(expect.arrayContaining(['grand', 'bass', 'drums']));
+  expect(jazzTracks.map(track => track.preset)).toEqual(expect.arrayContaining(['jazz-grand', 'upright-bass', 'jazz-brushes']));
+});
+
+test('Music Director previews, preserves a recorded melody, applies and undoes a local StyleSpec', async ({ page }) => {
+  await start(page);
+  const tracks = page.getByTestId('track-button');
+  await expect(tracks).toHaveCount(4);
+  await button(page, '预备拍').click();
+  await button(page, '屏幕琴键').click();
+  await button(page, '录制').click();
+  await expect(button(page, '结束录制')).toBeVisible();
+  await page.getByTestId('screen-key-60').click({ delay: 145 });
+  await button(page, '停止').click();
+  await button(page, '关闭屏幕琴键').click();
+  const melody = page.getByTestId('piano-note');
+  await expect(melody).toHaveCount(1);
+  const baseline = await melody.evaluate(note => {
+    const data = (note as HTMLElement).dataset;
+    return [data.pitch, data.start, data.duration, data.velocity];
+  });
+  await button(page, 'Music Director').click();
+  const director = page.getByRole('complementary', { name: 'Music Director', exact: true });
+  await director.getByLabel('描述想听到的音乐').fill('梦幻忧郁的后朋克，8 小节，126 BPM，A 小调。贝斯突出，带 Chorus 吉他。');
+  await director.getByRole('button', { name: '解析描述' }).click();
+  await expect(director.getByRole('region', { name: '曲风预览' })).toContainText('Post-Punk');
+  await expect(director.getByRole('region', { name: '曲风预览' })).toContainText('126 BPM');
+  await director.getByRole('button', { name: '预览编曲' }).click();
+  await expect(director.getByRole('heading', { name: '改动预览' })).toBeVisible();
+  await expect(tracks).toHaveCount(4);
+  await director.getByRole('button', { name: '应用到工程' }).click();
+  await expect(page.getByText('已应用编曲。撤销可恢复整次修改。', { exact: true })).toBeVisible();
+  await expect(page.getByLabel('BPM', { exact: true })).toHaveValue('126');
+  await expect.poll(() => tracks.count()).toBeGreaterThan(4);
+  await expect(tracks.first()).toContainText('锁定');
+  await expect(melody).toHaveCount(1);
+  expect(await melody.evaluate(note => {
+    const data = (note as HTMLElement).dataset;
+    return [data.pitch, data.start, data.duration, data.velocity];
+  })).toEqual(baseline);
+  await director.getByRole('button', { name: '关闭 Music Director', exact: true }).click();
+  await button(page, '撤销').click();
+  await expect(tracks).toHaveCount(4);
+  await expect(tracks.first()).not.toContainText('锁定');
+  await expect(page.getByLabel('BPM', { exact: true })).toHaveValue('110');
 });

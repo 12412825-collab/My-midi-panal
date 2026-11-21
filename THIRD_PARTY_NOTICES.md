@@ -44,3 +44,8 @@
 | `@types/node`、`@types/react`、`@types/react-dom` | 24.19.2、19.3.0、19.3.0 | MIT |
 
 构建产物附有 Vite、Rollup 与 esbuild 的上游许可，覆盖生成的浏览器辅助代码。其他开发依赖的完整版本见 `package-lock.json`，其许可文件随 npm 安装保留。
+
+## 2.0 新增依赖
+
+- fflate 0.8.2，MIT。用于打包本机导出文件，许可文本见 `public/fflate-LICENSE.txt`。[上游项目](https://github.com/101arrowz/fflate)
+- 原有 Salamander 样本从应用源码移出，集中存放在工作根的 `assets/samples/grand`。采样署名、许可和字节级内容继续保留。
