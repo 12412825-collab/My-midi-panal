@@ -11,4 +11,5 @@ export interface StudioPaths {
   tools: string;
 }
 export function studioPaths(appRoot?: string): StudioPaths;
+export function studioBuildPath(appRoot?: string): string;
 export function studioPort(args?: string[], fallback?: number): number;

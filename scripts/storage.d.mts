@@ -5,6 +5,7 @@ import type { ProjectOperation, ProjectRevision, ProjectSnapshot, StudioExportKi
 export interface StudioStorageConfig { root: string; data?: string; projects: string; exports: string; origin?: string }
 export interface StudioRepository {
   get(id: string): Promise<ProjectSnapshot | undefined>;
+  getRevision(id: string): Promise<number | undefined>;
   list(): Promise<ProjectSnapshot[]>;
   getActive(): Promise<ProjectSnapshot | undefined>;
   setActive(id: string): Promise<void>;

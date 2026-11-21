@@ -43,6 +43,16 @@ function adoption(snapshot: ProjectSnapshot): Project {
   return snapshot.project;
 }
 
+export function knownProjectRevision(id: string): number {
+  return revisions.get(id) ?? 0;
+}
+
+export function acceptProjectSnapshot(snapshot: ProjectSnapshot): Project {
+  const known = knownProjectRevision(snapshot.project.id);
+  if (snapshot.revision < known) throw new Error('窗口里已经打开了更新的修订。');
+  return adoption(snapshot);
+}
+
 function endpoint(id: string): string {
   return '/projects/' + encodeURIComponent(pathId(id));
 }
@@ -92,7 +102,12 @@ export async function getProjectSnapshot(id: string): Promise<ProjectSnapshot | 
 }
 
 export async function getProjectRevision(id: string): Promise<number | undefined> {
-  return (await getProjectSnapshot(id))?.revision;
+  try {
+    return (await request<{ revision: number }>(endpoint(id) + '/revision')).revision;
+  } catch (error) {
+    if (error instanceof StudioRequestError && error.status === 404) return undefined;
+    throw error;
+  }
 }
 
 export async function loadProject(id: string): Promise<Project | undefined> {
@@ -114,9 +129,13 @@ export function getProjectHistory(id: string): Promise<ProjectRevision[]> {
 }
 
 export async function restoreProjectRevision(id: string, revision: number): Promise<Project> {
+  return adoption(await requestProjectRestore(id, revision));
+}
+
+export async function requestProjectRestore(id: string, revision: number): Promise<ProjectSnapshot> {
   const baseRevision = revisions.get(id);
   if (!baseRevision) throw new Error('请先打开工程再恢复历史版本');
-  return adoption(await send<ProjectSnapshot>(endpoint(id) + '/restore', { baseRevision, revision }));
+  return send<ProjectSnapshot>(endpoint(id) + '/restore', { baseRevision, revision });
 }
 
 export async function saveStudioExport(name: string, kind: StudioExportKind, data: string | Blob | Uint8Array): Promise<StudioExportResult> {

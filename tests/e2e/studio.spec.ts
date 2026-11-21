@@ -1,9 +1,12 @@
-import { readFile, readdir } from 'node:fs/promises';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { studioPaths } from '../../scripts/paths.mjs';
 import type { Project } from '../../src/project/model';
+import type { ProjectSnapshot } from '../../src/project/storage';
 
 const { Midi } = createRequire(import.meta.url)('@tonejs/midi') as typeof import('@tonejs/midi');
 const exportRoot = path.join(studioPaths().root, 'caches', 'test');
@@ -18,11 +21,83 @@ async function start(page: Page) {
   const guide = page.getByRole('button', { name: '关闭新手引导' });
   if (await guide.isVisible()) await guide.click();
   await page.getByLabel('项目菜单', { exact: true }).click();
-  await button(page, '新建工程').click();
+  await Promise.all([
+    page.waitForResponse(response => response.url().endsWith('/api/studio/active') && response.request().method() === 'POST' && response.ok()),
+    button(page, '新建工程').click(),
+  ]);
   await expect(page.getByText('已新建本地工程', { exact: true })).toBeVisible();
   const compose = button(page, 'Compose · 编曲');
   if (await compose.getAttribute('aria-pressed') !== 'true') await compose.click();
 }
+
+async function activeSnapshot(page: Page): Promise<ProjectSnapshot> {
+  const result = await page.request.get('/api/studio/active');
+  expect(result.ok()).toBe(true);
+  return result.json() as Promise<ProjectSnapshot>;
+}
+
+async function cliBpm(snapshot: ProjectSnapshot, bpm: number, artifactFolder: string, dataRoot: string) {
+  await mkdir(artifactFolder, { recursive: true });
+  const patchFile = path.join(artifactFolder, 'codex-patch.json');
+  await writeFile(patchFile, JSON.stringify({
+    projectId: snapshot.project.id,
+    baseRevision: snapshot.revision,
+    edits: [{ op: 'project.set', set: { bpm } }],
+  }));
+  const result = await promisify(execFile)(process.execPath, [
+    'scripts/studio-control.mjs', 'apply', snapshot.project.id, patchFile, '--base', String(snapshot.revision),
+  ], { env: { ...process.env, STUDIO_DATA_ROOT: dataRoot } });
+  return JSON.parse(result.stdout) as { revision: number };
+}
+
+test('shows an actual CLI revision, accepts it, and restores the original as a new revision', async ({ page }, info) => {
+  await start(page);
+  const initial = await activeSnapshot(page);
+  const nextBpm = initial.project.bpm === 138 ? 139 : 138;
+  const result = await cliBpm(initial, nextBpm, info.outputDir, path.dirname(info.project.outputDir));
+  const trigger = page.getByRole('button', { name: '磁盘修订' });
+  await expect(trigger).toContainText('修订 ' + result.revision + ' 待评审');
+  await expect(page.getByLabel('BPM', { exact: true })).toHaveValue(String(initial.project.bpm));
+  await trigger.click();
+  const review = page.getByRole('dialog', { name: '磁盘修订与差异' });
+  await expect(review.getByLabel('版本差异')).toContainText(initial.project.bpm + ' → ' + nextBpm + ' BPM');
+  await review.getByRole('button', { name: '接受磁盘修订' }).click();
+  await expect(page.getByLabel('BPM', { exact: true })).toHaveValue(String(nextBpm));
+  await review.getByRole('button', { name: '选择恢复修订 ' + initial.revision, exact: true }).click();
+  await review.getByRole('button', { name: '恢复修订 ' + initial.revision + ' 为新版本', exact: true }).click();
+  await expect(page.getByLabel('BPM', { exact: true })).toHaveValue(String(initial.project.bpm));
+  const restored = await activeSnapshot(page);
+  expect(restored.revision).toBe(result.revision + 1);
+  expect(restored.restoredFrom).toBe(initial.revision);
+});
+
+test('never silently replaces a dirty draft with a CLI update and saves a separate copy', async ({ page }, info) => {
+  await start(page);
+  const initial = await activeSnapshot(page);
+  await page.route('**/api/studio/projects/' + initial.project.id, async route => {
+    if (route.request().method() === 'POST') await route.abort();
+    else await route.continue();
+  });
+  const bpm = page.getByLabel('BPM', { exact: true });
+  await bpm.fill('147');
+  await bpm.press('Tab');
+  await expect(page.getByText('保存失败', { exact: true })).toBeVisible();
+  const remote = await cliBpm(initial, 126, info.outputDir, path.dirname(info.project.outputDir));
+  const trigger = page.getByRole('button', { name: '磁盘修订' });
+  await expect(trigger).toContainText('修订 ' + remote.revision + ' 待评审');
+  await expect(bpm).toHaveValue('147');
+  await trigger.click();
+  const review = page.getByRole('dialog', { name: '磁盘修订与差异' });
+  await expect(review.getByRole('button', { name: '接受磁盘修订' })).toBeDisabled();
+  await review.getByRole('button', { name: '保留我的版本为副本' }).click();
+  await expect(page.getByLabel('项目菜单', { exact: true })).toContainText('我的副本');
+  await expect(bpm).toHaveValue('147');
+  const copied = await activeSnapshot(page);
+  expect(copied.project.id).not.toBe(initial.project.id);
+  expect(copied.project.bpm).toBe(147);
+  const original = await page.request.get('/api/studio/projects/' + initial.project.id);
+  expect((await original.json() as ProjectSnapshot).project.bpm).toBe(126);
+});
 
 function button(page: Page, name: string) {
   return page.getByRole('button', { name, exact: true });
@@ -57,7 +132,7 @@ function inspectWav(pcm: Buffer) {
   return (pcm.length - 44) / 4;
 }
 
-test('simulated SMK25 selection, capture, sustain and reconnect', async ({ page }) => {
+async function simulateSmk(page: Page) {
   await page.addInitScript(() => {
     class Port extends EventTarget {
       state = 'connected';
@@ -80,6 +155,10 @@ test('simulated SMK25 selection, capture, sustain and reconnect', async ({ page 
       },
     };
   });
+}
+
+test('simulated SMK25 selection, capture, sustain and reconnect', async ({ page }) => {
+  await simulateSmk(page);
   await start(page);
   await button(page, '连接 MIDI').click();
   await expect(page.getByLabel('输入设备')).toHaveValue('main');
@@ -115,6 +194,71 @@ test('simulated SMK25 selection, capture, sustain and reconnect', async ({ page 
   await expect(page.getByLabel('输入设备')).toHaveValue('main');
   await page.getByLabel('输入设备').selectOption('alt');
   await expect(page.getByText('已连接 MIDIIN2 (SMK25)', { exact: true })).toBeVisible();
+});
+
+test('hardware diagnostics and learned Pad route capture separate drums and piano from simulated SMK25', async ({ page }) => {
+  await simulateSmk(page);
+  await start(page);
+  await button(page, '硬件诊断').click();
+  const dialog = page.getByRole('dialog', { name: '硬件诊断' });
+  const connect = dialog.getByRole('button', { name: '连接 MIDI', exact: true });
+  if (await connect.isVisible()) await connect.click();
+  await expect(dialog.getByTestId('midi-permission')).toHaveText('已允许');
+  await expect(dialog.getByTestId('diagnostics-device')).toHaveText('SMK25');
+  await dialog.getByRole('button', { name: '测试音频' }).click();
+  await expect(dialog.getByTestId('audio-context-state')).toContainText('running');
+  await expect(dialog.getByTestId('audio-test-result')).toContainText('已测得输出峰值');
+
+  await page.evaluate(() => {
+    const midi = (window as unknown as SimulatedMidi).studioMidi;
+    for (const bytes of [[0x90, 60, 76], [0x90, 60, 0], [0xb0, 64, 127], [0xb0, 64, 0], [0xb0, 74, 88], [0xe0, 9, 81]]) {
+      midi.emit('main', bytes);
+    }
+  });
+  const trace = dialog.getByTestId('midi-trace');
+  await expect(trace.getByRole('cell', { name: 'Note On', exact: true })).toBeVisible();
+  await expect(trace.getByRole('cell', { name: 'Note Off', exact: true })).toBeVisible();
+  await expect(trace.getByRole('cell', { name: '音符 60 · 力度 76' })).toBeVisible();
+  await expect(trace.getByRole('cell', { name: 'CC74 · 值 88' })).toBeVisible();
+  await expect(trace.getByRole('cell', { name: 'CC64 · 127 · 踏板按下' })).toBeVisible();
+  await expect(trace.getByRole('cell', { name: 'Pitch Bend', exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: '关闭诊断' }).click();
+  await expect(dialog).toHaveCount(0);
+
+  const before = await activeSnapshot(page);
+  const drums = before.project.tracks.find(track => track.instrument === 'drums');
+  expect(drums).toBeTruthy();
+  await page.getByText('MIDI Learn', { exact: true }).click();
+  await page.getByTestId('pad-track-select').selectOption(drums!.id);
+  await page.getByLabel('MIDI 学习目标').selectOption('pad-kick');
+  await button(page, '开始绑定').click();
+  await page.evaluate(() => {
+    const midi = (window as unknown as SimulatedMidi).studioMidi;
+    midi.emit('main', [0x99, 72, 100]);
+    midi.emit('main', [0x89, 72, 0]);
+  });
+  await expect(page.getByText('Note 10/72 · Pad · 底鼓', { exact: true })).toBeVisible();
+  await expect(page.getByTestId('track-button').first()).toHaveAttribute('aria-pressed', 'true');
+  await button(page, '预备拍').click();
+  await button(page, '录制').click();
+  await expect(button(page, '结束录制')).toBeVisible();
+  await page.evaluate(() => {
+    const midi = (window as unknown as SimulatedMidi).studioMidi;
+    midi.emit('main', [0x90, 60, 73]);
+    midi.emit('main', [0x99, 72, 112]);
+  });
+  await expect(page.getByText(/Pad 底鼓 · 力度 112/).first()).toBeVisible();
+  await page.evaluate(() => (window as unknown as SimulatedMidi).studioMidi.emit('main', [0x89, 72, 0]));
+  // Leave the piano held. Stop must close it and persist both tracks in one take.
+  await Promise.all([
+    page.waitForResponse(response => response.request().method() === 'POST' &&
+      response.url().endsWith('/api/studio/projects/' + before.project.id) && response.ok()),
+    button(page, '结束录制').click(),
+  ]);
+  const after = await activeSnapshot(page);
+  expect(after.project.tracks[0].notes).toMatchObject([{ pitch: 60, velocity: 73 }]);
+  expect(after.project.tracks.find(track => track.id === drums!.id)?.notes).toMatchObject([{ pitch: 36, velocity: 112 }]);
+  await expect(page.getByTestId('track-button').first()).toHaveAttribute('aria-pressed', 'true');
 });
 
 test('record, drag, resize, mix, restore and export a real WAV in Edge', async ({ page }) => {

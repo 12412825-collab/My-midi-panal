@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { AudioEngine, PlaybackScheduler, measureMix, renderWav } from './audio';
-import { MidiDeviceManager, type DeviceState, type MidiControl } from './device';
+import { AudioEngine, PlaybackScheduler, analyzeMix, recommendMix, renderWav, type MixAnalysis, type MixRecommendation } from './audio';
+import { MidiDeviceManager, initialDeviceState, type DeviceState, type MidiControl } from './device';
+import {
+  InputRouter, QUICK_AUDITION_CHANNEL, SCREEN_CHANNEL, TEST_CHANNEL, drumTrack,
+  isPadTarget, padLabels, padPitches, type InputSource, type RoutedInput,
+} from './midi/routing';
 import { createDirectorDemo } from './director';
 import {
   MAX_BPM, MAX_TICK, MIN_BPM, PPQ, addAccompaniment, createDemo, createProject, createTrack, projectEnd,
@@ -11,9 +15,12 @@ import { exportMidi, importMidi, midiExportWarnings } from './project/midi';
 import { soundPresets } from './project/presets';
 import { effectiveEffects, presetById, type TrackEffects } from './project/instrument-presets';
 import { exportAiPackage, safeExportName, saveStems } from './project/handoff';
-import { decodeProject, encodeProject, getActiveProject, importLegacyBrowserProject, listLegacyBrowserProjects,
-  listProjects, loadProject, saveProject, saveStudioExport, setActiveProject } from './project/storage';
+import { acceptProjectSnapshot, decodeProject, encodeProject, getActiveProject, getProjectRevision, getProjectSnapshot,
+  importLegacyBrowserProject, knownProjectRevision, listLegacyBrowserProjects, listProjects, loadProject, requestProjectRestore,
+  saveProject, saveStudioExport, setActiveProject, type ProjectSnapshot } from './project/storage';
 import { StudioView } from './ui/StudioView';
+import { RevisionReview } from './ui/RevisionReview';
+import { MixQualityPanel } from './ui/MixQualityPanel';
 
 type Mode = 'idle' | 'playing' | 'paused' | 'recording';
 type Format = 'midi' | 'wav' | 'project' | 'stem' | 'ai';
@@ -27,14 +34,23 @@ const computerKeys = ['KeyA', 'KeyW', 'KeyS', 'KeyE', 'KeyD', 'KeyF', 'KeyT', 'K
 const pitches = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
 const pitchName = (pitch: number) => pitches[pitch % 12] + (Math.floor(pitch / 12) - 1);
 const bounds = (n: number, min: number, max: number) => Math.min(max, Math.max(min, n));
-const pendingDevice: DeviceState = { devices: [], deviceId: '', status: '等待连接', state: 'idle' };
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const dbText = (value: number | null) => value === null ? '静音' : value.toFixed(1) + ' dBFS';
 
-const padPitch = { 'pad-kick': 36, 'pad-snare': 38, 'pad-hat': 42 } as const;
 const bindingsKey = 'midi-sketch-studio.mappings.v2';
+const drumRouteKey = 'midi-sketch-studio.pad-routing.v1';
 function readBindings(): Record<string, LearnTarget> {
   try { return JSON.parse(localStorage.getItem(bindingsKey) || '{}'); } catch { return {}; }
+}
+
+function readPadRoutes(): Record<string, string> {
+  try {
+    const settings = JSON.parse(localStorage.getItem(drumRouteKey) || '{}');
+    if (settings && typeof settings === 'object') {
+      return Object.fromEntries(Object.entries(settings).filter(([, value]) => typeof value === 'string')) as Record<string, string>;
+    }
+  } catch { /* Routing can still be used for this session. */ }
+  return {};
 }
 
 function createRuntime() {
@@ -56,14 +72,19 @@ export function App() {
   const [countingIn, setCountingIn] = useState(false);
   const [metronome, setMetronome] = useState(false);
   const [countIn, setCountIn] = useState(true);
-  const [device, setDevice] = useState<DeviceState>(pendingDevice);
+  const [device, setDevice] = useState<DeviceState>(initialDeviceState);
   const manager = useRef<MidiDeviceManager | null>(null);
+  const [padSelections, setPadSelections] = useState(readPadRoutes);
+  const padRouting = useRef(padSelections);
+  const [testResult, setTestResult] = useState('点击测试音频，检查主混音输出。');
+  const testCounter = useRef(0);
+  const testVoice = useRef<{ trackId: string; pitch: number } | null>(null);
   const [midiSignal, setMidiSignal] = useState('等待 MIDI 信号');
   const [currentNotes, setCurrentNotes] = useState<number[]>([]);
-  const held = useRef(new Map<string, number>());
+  const [router] = useState(() => new InputRouter());
   const auditioning = useRef(new Set<number>());
   const [recordingNotes, setRecordingNotes] = useState<Note[]>([]);
-  const take = useRef<{ engine: RecordingEngine; track: string } | null>(null);
+  const take = useRef<{ engines: Map<string, RecordingEngine>; track: string } | null>(null);
   const [message, setMessage] = useState('');
   const [saveState, setSaveState] = useState('打开本地工程');
   const [loading, setLoading] = useState(true);
@@ -73,8 +94,15 @@ export function App() {
   const [bindings, setBindings] = useState(readBindings);
   const mappings = useRef(bindings);
   const [legacy, setLegacy] = useState<Project[] | null>(null);
-  const mixBefore = useRef<{ id: string; masterVolume: number; tracks: Project['tracks'] } | null>(null);
+  const [mixReview, setMixReview] = useState<{ original: Project; analysis: MixAnalysis; recommendation: MixRecommendation | null } | null>(null);
+  const [mixTake, setMixTake] = useState<'before' | 'after'>('before');
   const writes = useRef<Promise<unknown>>(Promise.resolve());
+  const pendingWrites = useRef(0);
+  const loadedDraft = useRef<Project | null>(null);
+  const [unsaved, setUnsaved] = useState(false);
+  const [incomingRevision, setIncomingRevision] = useState<ProjectSnapshot | null>(null);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [reviewBusy, setReviewBusy] = useState(false);
   const past = useRef<Project[]>([]);
   const future = useRef<Project[]>([]);
   const lastEdit = useRef<{ key: string; time: number } | null>(null);
@@ -99,21 +127,29 @@ export function App() {
   function selectTrack(id: string): void {
     if (activeTrack.current === id || !current.current.tracks.some(track => track.id === id)) return;
     if (operating.current === 'recording') pause();
-    releaseLive();
     activeTrack.current = id;
     setTrack(id);
+    setCurrentNotes(router.activePitches(id));
   }
 
   function queueSave(value: Project, activate = false): void {
+    pendingWrites.current++;
+    setUnsaved(true);
     setSaveState('保存到项目磁盘…');
     setProjects(list => [value, ...list.filter(item => item.id !== value.id)].sort((a, b) => b.updatedAt - a.updatedAt));
     writes.current = writes.current.catch(() => {}).then(async () => {
       await saveProject(value);
+      if (current.current === value) {
+        loadedDraft.current = value;
+        setUnsaved(false);
+        setSaveState('已保存到工作盘');
+      }
       if (activate) await setActiveProject(value.id);
-      setSaveState('已保存到工作盘');
     }).catch(error => {
-      setSaveState('保存失败');
+      if (current.current.id === value.id) setSaveState('保存失败');
       setMessage('自动保存失败。磁盘上的旧版本已保留。' + errorText(error));
+    }).finally(() => {
+      pendingWrites.current--;
     });
   }
 
@@ -122,6 +158,10 @@ export function App() {
     setProjectValue(value);
     runtime.audio.sync(value);
     if (save) queueSave(value, activate);
+    else {
+      loadedDraft.current = value;
+      setUnsaved(false);
+    }
   }
 
   function edit(value: Project, key = ''): void {
@@ -154,36 +194,65 @@ export function App() {
     past.current = [];
     future.current = [];
     lastEdit.current = null;
+    setIncomingRevision(null);
+    setReviewOpen(false);
     installProject(isNew ? { ...value, updatedAt: Date.now() } : value, true, true);
     selectTrack(value.tracks[0].id);
     setMessage(note);
   }
 
-  function releaseLive(): void {
-    runtime.audio.panic();
-    held.current.clear();
-    auditioning.current.clear();
-    setCurrentNotes([]);
+  function releaseLive(source?: 'hardware'): void {
+    const releases = router.release(source);
+    if (source === 'hardware') {
+      for (const { trackId, event } of releases) runtime.audio.input(trackId, event);
+      for (let channel = 0; channel < 16; channel++) {
+        runtime.audio.pitchBend(channel, 8192);
+        runtime.audio.modulate(channel, 0);
+      }
+    } else {
+      runtime.audio.panic();
+      auditioning.current.clear();
+    }
+    setCurrentNotes(router.activePitches(activeTrack.current));
   }
 
-  function receive(event: InputEvent, source: 'hardware' | 'screen', timeStamp?: number, monitor = true): void {
+  function selectPadTrack(id: string): void {
+    const value = current.current;
+    if (id !== 'auto' && id !== 'off' && value.tracks.find(track => track.id === id)?.instrument !== 'drums') return;
+    const next = { ...padRouting.current, [value.id]: id };
+    padRouting.current = next;
+    setPadSelections(next);
+    try { localStorage.setItem(drumRouteKey, JSON.stringify(next)); } catch { /* Keep the live selection. */ }
+  }
+
+  function receive(event: InputEvent, source: InputSource, timeStamp?: number, monitor = true,
+    pad?: { trackId?: string; pitch: number }): RoutedInput[] {
     const target = take.current?.track || activeTrack.current;
-    if (event.kind !== 'sustain') {
-      const key = source + ':' + event.channel + ':' + event.pitch;
-      if (event.kind === 'on') held.current.set(key, event.pitch);
-      else held.current.delete(key);
-      setCurrentNotes(Array.from(new Set(held.current.values())));
-    }
+    const actions = router.route(event, source, target, pad);
+    if (event.kind !== 'sustain') setCurrentNotes(router.activePitches(activeTrack.current));
     if (source === 'hardware') {
-      if (event.kind === 'on') setMidiSignal(pitchName(event.pitch) + ' · 力度 ' + event.velocity);
+      if (event.kind === 'on' && !pad) setMidiSignal(pitchName(event.pitch) + ' · 力度 ' + event.velocity);
       else if (event.kind === 'sustain') setMidiSignal(event.value >= 64 ? '延音踏板按下' : '延音踏板松开');
     }
-    if (take.current && !runtime.scheduler.countingIn) {
+    const recording = take.current;
+    if (recording && !runtime.scheduler.countingIn) {
       const lagMs = timeStamp === undefined ? 0 : bounds(performance.now() - timeStamp, 0, 150);
-      const tick = runtime.scheduler.position - lagMs * PPQ * current.current.bpm / 60_000;
-      take.current.engine.input(event, Math.max(cursor.current, Math.round(tick)));
+      const tick = Math.max(cursor.current, Math.round(runtime.scheduler.position - lagMs * PPQ * current.current.bpm / 60_000));
+      for (const action of actions) {
+        const track = current.current.tracks.find(item => item.id === action.trackId);
+        if (!track || track.locked) continue;
+        let engine = recording.engines.get(action.trackId);
+        if (!engine && action.event.kind !== 'off') {
+          engine = new RecordingEngine();
+          recording.engines.set(action.trackId, engine);
+        }
+        engine?.input(action.event, tick);
+      }
     }
-    if (monitor) runtime.audio.input(target, event);
+    if (monitor) {
+      for (const action of actions) if (action.monitor) runtime.audio.input(action.trackId, action.event);
+    }
+    return actions;
   }
 
   function armLearn(target: LearnTarget | null): void {
@@ -204,9 +273,18 @@ export function App() {
   handlers.current.input = (event, time) => {
     if (event.kind !== 'sustain') {
       const key = 'Note ' + (event.channel + 1) + '/' + event.pitch;
-      if (event.kind === 'on' && learnRef.current?.startsWith('pad-')) bindControl(key, learnRef.current);
+      if (event.kind === 'on' && isPadTarget(learnRef.current)) bindControl(key, learnRef.current);
       const binding = mappings.current[key];
-      if (binding && binding in padPitch) event = { ...event, pitch: padPitch[binding as keyof typeof padPitch] };
+      if (isPadTarget(binding)) {
+        const value = current.current;
+        const target = drumTrack(value, padRouting.current[value.id] ?? 'auto');
+        if (event.kind === 'on') {
+          setMidiSignal('Pad ' + padLabels[binding] + ' · 力度 ' + event.velocity +
+            (target ? ' → ' + target.name : ' · 未选择鼓轨'));
+        }
+        receive(event, 'hardware', time, true, { trackId: target?.id, pitch: padPitches[binding] });
+        return;
+      }
     }
     receive(event, 'hardware', time);
   };
@@ -230,8 +308,8 @@ export function App() {
     setMidiSignal(key + ' · ' + event.value);
   };
   handlers.current.lost = reason => {
-    if (operating.current === 'recording') pause();
-    releaseLive();
+    if (operating.current === 'recording') pause({ preserveScreen: true });
+    releaseLive('hardware');
     setMidiSignal('等待 MIDI 信号');
     if (reason === 'disconnect') setMessage('MIDI 已断开。悬挂的声音已释放。');
   };
@@ -265,13 +343,10 @@ export function App() {
         if (alive) setLoading(false);
       }
     })();
-    if (typeof navigator.requestMIDIAccess === 'function' && navigator.permissions) {
-      void navigator.permissions.query({ name: 'midi' as PermissionName }).then(permission => {
-        if (alive && permission.state === 'granted') deviceManager.connect();
-      }).catch(() => {});
-    }
+    void deviceManager.watchPermission();
     return () => {
       alive = false;
+      testCounter.current++;
       deviceManager.dispose();
       runtime.scheduler.stop();
       runtime.audio.dispose();
@@ -288,7 +363,10 @@ export function App() {
         const tick = runtime.scheduler.position;
         setPosition(tick);
         setCountingIn(runtime.scheduler.countingIn);
-        if (take.current) setRecordingNotes(take.current.engine.preview(Math.max(0, tick)));
+        if (take.current) {
+          const recorder = take.current.engines.get(take.current.track);
+          if (recorder) setRecordingNotes(recorder.preview(Math.max(0, tick)));
+        }
       }
       frame = requestAnimationFrame(update);
     };
@@ -320,19 +398,24 @@ export function App() {
     take.current = null;
     setRecordingNotes([]);
     if (!recording) return;
-    const notes = recording.engine.finish(Math.round(tick));
-    if (!notes.length) {
+    const captured = new Map(Array.from(recording.engines, ([id, engine]) => [id, engine.finish(Math.round(tick))]));
+    const value = current.current;
+    let noteCount = 0;
+    let trackCount = 0;
+    const tracks = value.tracks.map(track => {
+      const notes = captured.get(track.id);
+      if (!notes?.length || track.locked) return track;
+      noteCount += notes.length;
+      trackCount++;
+      return { ...track, notes: [...track.notes, ...notes].sort((a, b) => a.start - b.start || a.pitch - b.pitch) };
+    });
+    if (!noteCount) {
       setMessage('这次没有录到音符。');
       return;
     }
-    const value = current.current;
-    edit({
-      ...value,
-      tracks: value.tracks.map(track => track.id === recording.track
-        ? { ...track, notes: [...track.notes, ...notes].sort((a, b) => a.start - b.start || a.pitch - b.pitch) }
-        : track),
-    });
-    setMessage('本次录制添加了 ' + notes.length + ' 个音符，已加入自动保存队列。');
+    edit({ ...value, tracks });
+    setMessage('本次录制添加了 ' + noteCount + ' 个音符' +
+      (trackCount > 1 ? '，分布在 ' + trackCount + ' 条轨道' : '') + '，已加入自动保存队列。');
   }
 
   function stop(): void {
@@ -347,7 +430,7 @@ export function App() {
     releaseLive();
   }
 
-  function pause(): void {
+  function pause(options: { preserveScreen?: boolean } = {}): void {
     if (operating.current !== 'playing' && operating.current !== 'recording') return;
     runningId.current++;
     const tick = starting.current ? cursor.current : runtime.scheduler.pause();
@@ -357,7 +440,7 @@ export function App() {
     setMode('paused');
     setCountingIn(false);
     moveCursor(tick);
-    releaseLive();
+    if (!options.preserveScreen) releaseLive();
   }
 
   async function begin(record: boolean): Promise<void> {
@@ -382,7 +465,7 @@ export function App() {
     }
     moveCursor(position);
     if (record) {
-      take.current = { engine: new RecordingEngine(), track: activeTrack.current };
+      take.current = { engines: new Map([[activeTrack.current, new RecordingEngine()]]), track: activeTrack.current };
       setRecordingNotes([]);
     }
     setMode(record ? 'recording' : 'playing');
@@ -466,7 +549,7 @@ export function App() {
     if (down) {
       if (auditioning.current.has(pitch)) return;
       auditioning.current.add(pitch);
-      const event: InputEvent = { kind: 'on', channel: 15, pitch, velocity: 98 };
+      const event: InputEvent = { kind: 'on', channel: SCREEN_CHANNEL, pitch, velocity: 98 };
       const target = activeTrack.current;
       if (runtime.audio.running) {
         receive(event, 'screen');
@@ -478,24 +561,54 @@ export function App() {
         if (!ok || activeTrack.current !== target) return;
         if (auditioning.current.has(pitch)) runtime.audio.input(target, event);
         else if (performance.now() - started < 450) {
-          runtime.audio.input(target, { ...event, channel: 13 });
-          window.setTimeout(() => runtime.audio.input(target, { kind: 'off', pitch, channel: 13 }), 110);
+          runtime.audio.input(target, { ...event, channel: QUICK_AUDITION_CHANNEL });
+          window.setTimeout(() => runtime.audio.input(target, { kind: 'off', pitch, channel: QUICK_AUDITION_CHANNEL }), 110);
         }
       });
     } else {
       if (!auditioning.current.delete(pitch)) return;
-      receive({ kind: 'off', channel: 15, pitch }, 'screen');
+      receive({ kind: 'off', channel: SCREEN_CHANNEL, pitch }, 'screen');
     }
   }
 
   function testSound(): void {
     const target = current.current.tracks.find(track => track.id === activeTrack.current);
     const pitch = target?.instrument === 'drums' ? 36 : target?.instrument === 'bass' ? 43 : 60;
+    const token = ++testCounter.current;
+    if (testVoice.current) {
+      runtime.audio.input(testVoice.current.trackId, { kind: 'off', channel: TEST_CHANNEL, pitch: testVoice.current.pitch });
+      testVoice.current = null;
+    }
+    setTestResult('正在启动音频…');
     void unlock().then(ok => {
-      if (!ok || !target) return;
-      runtime.audio.input(target.id, { kind: 'on', channel: 14, pitch, velocity: 108 });
-      window.setTimeout(() => runtime.audio.input(target.id, { kind: 'off', channel: 14, pitch }), 550);
+      if (token !== testCounter.current) return;
+      if (!ok || !target) {
+        setTestResult('音频未启动，请在独立 Edge 中点击试听。');
+        return;
+      }
+      runtime.audio.input(target.id, { kind: 'on', channel: TEST_CHANNEL, pitch, velocity: 108 });
+      testVoice.current = { trackId: target.id, pitch };
+      window.setTimeout(() => {
+        if (token !== testCounter.current) return;
+        runtime.audio.input(target.id, { kind: 'off', channel: TEST_CHANNEL, pitch });
+        testVoice.current = null;
+      }, 520);
       setMessage('正在试听 ' + target.name + ' 的音色。');
+      setTestResult('正在试听 ' + target.name + '…');
+      const started = performance.now();
+      let peak = 0;
+      const sample = (now: number) => {
+        if (token !== testCounter.current) return;
+        peak = Math.max(peak, runtime.audio.peak());
+        if (now - started < 650) {
+          requestAnimationFrame(sample);
+          return;
+        }
+        setTestResult(peak > .0001
+          ? '已测得输出峰值 ' + (20 * Math.log10(peak)).toFixed(1) + ' dBFS'
+          : '主输出没有测到信号。检查主音量、静音及独奏设置。');
+      };
+      requestAnimationFrame(sample);
     });
   }
 
@@ -593,24 +706,115 @@ export function App() {
     });
   }
 
+  useEffect(() => {
+    if (loading) return;
+    const id = project.id;
+    let disposed = false;
+    let checking = false;
+    const check = async () => {
+      if (disposed || checking || document.hidden || pendingWrites.current || !knownProjectRevision(id)) return;
+      checking = true;
+      try {
+        const version = await getProjectRevision(id);
+        if (!version || version <= knownProjectRevision(id) || pendingWrites.current) return;
+        const snapshot = await getProjectSnapshot(id);
+        if (!disposed && current.current.id === id && snapshot && snapshot.revision > knownProjectRevision(id)) {
+          setIncomingRevision(previous => previous?.revision === snapshot.revision ? previous : snapshot);
+        }
+      } catch { /* Autosave and manual refresh surface service errors. */ }
+      finally { checking = false; }
+    };
+    const timer = window.setInterval(() => void check(), 2200);
+    const onFocus = () => void check();
+    window.addEventListener('focus', onFocus);
+    return () => { disposed = true; clearInterval(timer); window.removeEventListener('focus', onFocus); };
+  }, [project.id, loading]);
+
+  function installDiskRevision(snapshot: ProjectSnapshot, note: string): void {
+    const value = acceptProjectSnapshot(snapshot);
+    stop();
+    past.current = [];
+    future.current = [];
+    lastEdit.current = null;
+    installProject(value, false);
+    if (!value.tracks.some(track => track.id === activeTrack.current)) selectTrack(value.tracks[0].id);
+    setProjects(list => [value, ...list.filter(item => item.id !== value.id)]);
+    setIncomingRevision(null);
+    setSaveState('已从工作盘打开');
+    setMessage(note);
+  }
+
+  const isRecordingNow = () => operating.current === 'recording';
+
   async function refreshFromDisk(): Promise<void> {
-    if (operating.current === 'recording') {
-      setMessage('结束录制后即可刷新磁盘版本。');
-      return;
-    }
+    const id = current.current.id;
     try {
       await writes.current;
-      const value = await loadProject(current.current.id);
-      if (!value) throw new Error('工作盘未找到该工程。');
+      const snapshot = await getProjectSnapshot(id);
+      if (current.current.id !== id) return;
+      if (!snapshot) throw new Error('工作盘未找到该工程。');
+      if (snapshot.revision > knownProjectRevision(id)) {
+        setIncomingRevision(snapshot);
+        setReviewOpen(true);
+      } else setMessage('当前工程已是最新磁盘修订。');
+    } catch (problem) { setMessage('刷新失败。' + errorText(problem)); }
+  }
+
+  async function acceptIncoming(snapshot: ProjectSnapshot): Promise<void> {
+    const draft = current.current;
+    if (reviewBusy || pendingWrites.current || draft !== loadedDraft.current || isRecordingNow() || draft.id !== snapshot.project.id) return;
+    setReviewBusy(true);
+    try {
+      const latest = await getProjectSnapshot(draft.id);
+      if (!latest) throw new Error('工作盘未找到该工程。');
+      if (latest.revision !== snapshot.revision || current.current !== draft || pendingWrites.current || isRecordingNow()) {
+        if (current.current.id === draft.id) setIncomingRevision(latest);
+        setMessage('编辑或磁盘版本已变动，请重新比较。');
+        return;
+      }
+      installDiskRevision(latest, '已接受磁盘修订 ' + latest.revision + '。');
+    } catch (problem) { setMessage('接受失败。' + errorText(problem)); }
+    finally { setReviewBusy(false); }
+  }
+
+  async function keepLocalDraft(): Promise<void> {
+    if (reviewBusy || pendingWrites.current || isRecordingNow()) return;
+    const draft = current.current;
+    const copy = { ...draft, id: crypto.randomUUID(), name: (draft.name.slice(0, 86) + ' · 我的副本'), updatedAt: Date.now() };
+    setReviewBusy(true);
+    try {
+      await saveProject(copy);
+      setProjects(list => [copy, ...list.filter(item => item.id !== copy.id)]);
+      if (current.current !== draft || isRecordingNow()) {
+        setMessage('已保存副本。此后发生的编辑仍留在当前窗口。');
+        return;
+      }
+      await setActiveProject(copy.id);
+      if (current.current !== draft || isRecordingNow()) return;
       stop();
+      installProject(copy, false);
       past.current = [];
       future.current = [];
-      installProject(value, false);
-      if (!value.tracks.some(track => track.id === activeTrack.current)) selectTrack(value.tracks[0].id);
-      setProjects(await listProjects());
-      setSaveState('已从工作盘打开');
-      setMessage('已读入磁盘最新版本。');
-    } catch (problem) { setMessage('刷新失败。' + errorText(problem)); }
+      lastEdit.current = null;
+      setIncomingRevision(null);
+      setReviewOpen(false);
+      setSaveState('已保存到工作盘');
+      setMessage('已将我的版本保存为新工程。原工程的磁盘修订仍保留。');
+    } catch (problem) { setMessage('无法保存副本。' + errorText(problem)); }
+    finally { setReviewBusy(false); }
+  }
+
+  async function restoreRevision(revision: number): Promise<void> {
+    const draft = current.current;
+    if (reviewBusy || pendingWrites.current || draft !== loadedDraft.current || isRecordingNow()) return;
+    setReviewBusy(true);
+    try {
+      const restored = await requestProjectRestore(draft.id, revision);
+      if (current.current === draft && !pendingWrites.current && !isRecordingNow()) {
+        installDiskRevision(restored, '已将修订 ' + revision + ' 恢复为新修订 ' + restored.revision + '。');
+      } else if (current.current.id === draft.id) setIncomingRevision(restored);
+    } catch (problem) { setMessage('恢复失败。' + errorText(problem)); }
+    finally { setReviewBusy(false); }
   }
 
   async function scanLegacy(): Promise<void> {
@@ -625,48 +829,47 @@ export function App() {
     } catch (problem) { setMessage('复制失败。' + errorText(problem)); }
   }
 
-  async function autoMix(action: 'measure' | 'recommend' | 'compare'): Promise<void> {
-    const snapshot = current.current;
-    if (action === 'compare') {
-      const previous = mixBefore.current;
-      if (!previous || previous.id !== snapshot.id) return;
-      mixBefore.current = { id: snapshot.id, masterVolume: snapshot.masterVolume, tracks: snapshot.tracks };
-      const tracks = snapshot.tracks.map(track => {
-        if (track.locked) return track;
-        const original = previous.tracks.find(item => item.id === track.id);
-        return original ? { ...track, volume: original.volume, pan: original.pan, reverb: original.reverb, effects: original.effects } : track;
-      });
-      edit({ ...snapshot, masterVolume: previous.masterVolume, tracks });
-      setMessage('已切换到另一份混音。音符保持不变。');
+  function listenMix(choice: 'before' | 'after'): void {
+    if (!mixReview || mixReview.original !== current.current || isRecordingNow()) {
+      setMessage('请结束录制，并生成当前工程的混音建议后试听。');
       return;
     }
-    if (exporting) return;
+    const draft = choice === 'before' ? mixReview.original : mixReview.recommendation?.project;
+    if (draft) {
+      setMixTake(choice);
+      listenCandidate(draft);
+      setMessage(choice === 'before' ? '试听 A · 原混音' : '试听 B · 建议混音');
+    } else setMessage('请先点击「建议混音」生成 B 版本。');
+  }
+
+  async function autoMix(action: 'measure' | 'recommend' | 'compare'): Promise<void> {
+    if (action === 'compare') {
+      listenMix(mixTake === 'after' || !mixReview?.recommendation ? 'before' : 'after');
+      return;
+    }
+    if (exporting || isRecordingNow()) return;
+    const snapshot = current.current;
     setExporting(true);
     try {
-      setMessage('正在测量实际音频…');
-      const stats = await measureMix(snapshot);
-      if (action === 'measure') {
-        const selected = snapshot.tracks.find(track => track.id === activeTrack.current);
-        const stem = selected ? await measureMix(snapshot, { trackIds: [selected.id] }) : null;
-        setMessage('主输出峰值 ' + dbText(stats.peakDbfs) + ' · RMS ' + dbText(stats.rmsDbfs)
-          + (stem && selected ? '\n' + selected.name + ' 峰值 ' + dbText(stem.peakDbfs) + ' · RMS ' + dbText(stem.rmsDbfs) : ''));
-        return;
-      }
-      if (current.current !== snapshot) {
+      setMessage(action === 'measure' ? '正在测量实际音频…' : '正在渲染原混音与建议混音…');
+      const suggestion = action === 'recommend' ? await recommendMix(snapshot) : null;
+      const analysis = suggestion?.before ?? await analyzeMix(snapshot);
+      if (current.current !== snapshot || isRecordingNow()) {
         setMessage('测量期间工程有改动，请重新测量。');
         return;
       }
-      mixBefore.current = { id: snapshot.id, masterVolume: snapshot.masterVolume, tracks: snapshot.tracks };
-      const factor = stats.peakDbfs !== null ? Math.min(1.15, Math.pow(10, (-3 - stats.peakDbfs) / 20)) : 1;
-      const tracks = snapshot.tracks.map(track => {
-        if (track.locked || !track.notes.length) return track;
-        const target = snapshot.director?.spec.parts.find(item => item.role === track.role);
-        return target ? { ...track, volume: Math.min(1, Math.pow(10, target.mix.gainDb / 20)), pan: target.mix.pan, reverb: target.mix.reverb } : track;
-      });
-      edit({ ...snapshot, tracks, masterVolume: bounds(snapshot.masterVolume * factor, 0, 1) });
-      setMessage('已应用建议混音。可用 A/B 切回试听，再测量新混音。');
+      setMixTake('before');
+      setMixReview({ original: snapshot, analysis, recommendation: suggestion });
+      setMessage(suggestion ? '建议混音已就绪。可先试听 A/B，再决定应用。' : '混音测量已就绪。');
     } catch (problem) { setMessage('测量失败。' + errorText(problem)); }
     finally { setExporting(false); }
+  }
+
+  function applyMixRecommendation(): void {
+    if (!mixReview?.recommendation || mixReview.original !== current.current || isRecordingNow()) return;
+    stop();
+    edit(mixReview.recommendation.project);
+    setMessage('已应用建议混音。可撤销，原磁盘修订也保留。');
   }
 
   function accompany(style: Style): void {
@@ -689,7 +892,7 @@ export function App() {
   keys.current.down = event => {
     if (loading || event.repeat || event.defaultPrevented || event.isComposing) return;
     const target = event.target as HTMLElement | null;
-    if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+    if (target?.closest('input, textarea, select, [contenteditable="true"], dialog.hardware-diagnostics')) return;
     const modifier = event.ctrlKey || event.metaKey;
     if (modifier && (event.code === 'KeyZ' || event.code === 'KeyY')) {
       event.preventDefault();
@@ -735,16 +938,26 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (mode !== 'recording') return;
+    if (mode !== 'recording' && !unsaved) return;
     const protect = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; };
     window.addEventListener('beforeunload', protect);
     return () => window.removeEventListener('beforeunload', protect);
-  }, [mode]);
+  }, [mode, unsaved]);
 
   return loading
     ? <main aria-busy="true" style={{ padding: 32, color: '#eee', backgroundColor: '#15161b', minHeight: '100vh' }}>正在打开本地工程…</main>
     : <StudioView
       project={project}
+      revisionReview={<RevisionReview key={project.id} project={project} known={knownProjectRevision(project.id)}
+        incoming={incomingRevision?.project.id === project.id ? incomingRevision : null}
+        unsaved={unsaved} blocked={reviewBusy || mode === 'recording' || saveState === '保存到项目磁盘…'}
+        open={reviewOpen} onOpen={setReviewOpen}
+        onAccept={() => incomingRevision && void acceptIncoming(incomingRevision)}
+        onCopy={() => void keepLocalDraft()} onPreview={() => incomingRevision && listenCandidate(incomingRevision.project)}
+        onRestore={revision => void restoreRevision(revision)} />}
+      mixReview={mixReview?.original.id === project.id ? <MixQualityPanel analysis={mixReview.analysis}
+        recommendation={mixReview.recommendation} selected={mixTake} stale={mixReview.original !== project}
+        onListen={listenMix} onApply={applyMixRecommendation} /> : null}
       projects={projects}
       trackId={trackId}
       position={position}
@@ -756,6 +969,12 @@ export function App() {
       deviceId={device.deviceId}
       midiStatus={device.status}
       midiSignal={midiSignal}
+      hardware={{
+        device, testResult,
+        padTrack: padSelections[project.id] ?? 'auto',
+        readAudioState: () => runtime.audio.contextState,
+        readTrace: () => manager.current?.trace ?? [],
+      }}
       currentNotes={currentNotes}
       recordingNotes={recordingNotes}
       message={message}
@@ -769,6 +988,7 @@ export function App() {
       peak={track => runtime.audio.peak(track)}
       actions={{
         connectMidi,
+        selectPadTrack,
         selectDevice: id => { void unlock(); manager.current?.select(id); },
         selectTrack, replaceNotes, changeTrack, addTrack, setProject,
         play: () => void begin(false),
@@ -787,7 +1007,7 @@ export function App() {
         directorDemo: (id: DirectorDemo) => activate(createDirectorDemo(id), '已打开可编辑的原创示例。', true),
         selectPreset: (id, preset) => {
           const entry = presetById(preset);
-          if (entry) changeTrack(id, { instrument: entry.instrument, preset: entry.id, effects: undefined });
+          if (entry) changeTrack(id, { instrument: entry.instrument, preset: entry.id });
         },
         setMacro: (id, key, value) => {
           const track = current.current.tracks.find(item => item.id === id);

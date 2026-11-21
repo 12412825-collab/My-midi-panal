@@ -1,0 +1,45 @@
+.hardware-diagnostics {
+  width: min(640px, calc(100vw - 30px));
+  max-height: min(82vh, 680px);
+  overflow: auto;
+  border: 1px solid #424a42;
+  border-radius: 14px;
+  padding: 18px;
+  margin: auto;
+  background: #202521;
+  color: #e7eee8;
+  box-shadow: 0 20px 70px #0008;
+}
+
+.hardware-diagnostics::backdrop { background: #0b0d0cd4; }
+.diagnostics-heading, .diagnostic-actions {
+  display: flex;
+  gap: 8px 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.diagnostics-heading { justify-content: space-between; }
+.diagnostics-heading h2 { margin: 0; font-size: 19px; }
+.diagnostics-status {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+  margin: 16px 0 12px;
+}
+.diagnostics-status > div { background: #151a16; border-radius: 7px; min-width: 0; padding: 8px 10px; }
+.diagnostics-status dt { font-size: 13px; color: #a8b5ad; margin-bottom: 4px; }
+.diagnostics-status dd { margin: 0; font-size: 14px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.diagnostic-actions > span { font-size: 13px; color: #cad6cc; }
+.hardware-diagnostics h3 { margin: 16px 0 5px; font-size: 14px; }
+.diagnostic-trace { min-height: 66px; max-height: 235px; overflow: auto; border: 1px solid #394139; border-radius: 7px; }
+.diagnostic-trace p { padding: 10px; margin: 0; font-size: 13px; color: #a8b5ad; }
+.diagnostic-trace table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+.diagnostic-trace th, .diagnostic-trace td { padding: 5px 8px; text-align: left; border-bottom: 1px solid #394139; }
+.diagnostic-trace th { position: sticky; top: 0; color: #cbd8ce; background: #202521; }
+.diagnostic-trace tr:last-child td { border-bottom: 0; }
+.diagnostic-steps { margin-top: 10px; color: #cbd8ce; font-size: 13px; line-height: 1.55; }
+.diagnostic-steps summary { cursor: pointer; }
+.diagnostic-steps ol { padding-left: 21px; }
+.hardware-diagnostics-toggle { margin: 4px 0; }
+.pad-routing-label { display: block; margin: 8px 0 3px; font-size: 12px; }
+.learn-menu .pad-routing-status { color: #a8b5ad; font-size: 12px; line-height: 1.35; margin: 3px 0 7px; }

@@ -20,6 +20,10 @@ export function studioPaths(appRoot = defaultApp) {
   };
 }
 
+export function studioBuildPath(appRoot = defaultApp) {
+  return path.resolve(appRoot, process.env.STUDIO_BUILD_DIR || 'dist');
+}
+
 export function studioPort(args = process.argv.slice(2), fallback = 17626) {
   const index = args.indexOf('--port');
   const port = Number(index >= 0 ? args[index + 1] : process.env.STUDIO_PORT || fallback);

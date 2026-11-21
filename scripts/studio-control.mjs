@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { decodeProject, pathId, validateProject } from './project-codec.mjs';
 import { checkLockedTracks, createStudioRepository, StudioStorageError } from './storage.mjs';
+import { studioBuildPath } from './paths.mjs';
 
 const projectFields = new Set(['name', 'bpm', 'masterVolume', 'loop', 'director']);
 const trackFields = new Set(['name', 'instrument', 'color', 'volume', 'pan', 'reverb', 'muted', 'solo', 'role', 'preset', 'effects']);
@@ -172,7 +173,7 @@ async function readPatch(file) {
   const contents = await readFile(file);
   if (contents.length > maxPatchBytes) throw new Error('补丁文件过大');
   try {
-    return JSON.parse(contents.toString('utf8'));
+    return JSON.parse(contents.toString('utf8').replace(/^\uFEFF/, ''));
   } catch {
     throw new Error('补丁文件不是有效 JSON');
   }
@@ -205,7 +206,7 @@ export async function runStudioControl(repository, args) {
     }));
   }
   if (command === 'styles' && !rest.length) {
-    const { styleRecipes } = await import('../dist/bridge/director.mjs');
+    const { styleRecipes } = await import(pathToFileURL(path.join(studioBuildPath(), 'bridge', 'director.mjs')).href);
     return styleRecipes.map(recipe => ({ id: recipe.id, name: recipe.label }));
   }
   if (!['inspect', 'preview', 'apply', 'history', 'undo', 'import', 'plan-style'].includes(command)) {
@@ -231,7 +232,7 @@ export async function runStudioControl(repository, args) {
   if (!snapshot) throw new Error('工程不存在：' + id);
   if (command === 'inspect') return snapshot;
   if (command === 'plan-style') {
-    const { parseStyle, applyStyle } = await import('../dist/bridge/director.mjs');
+    const { parseStyle, applyStyle } = await import(pathToFileURL(path.join(studioBuildPath(), 'bridge', 'director.mjs')).href);
     const prompt = flags.get('--prompt') || '';
     const recipe = flags.get('--recipe');
     if (!prompt && !recipe) throw new Error('请提供 --prompt 或 --recipe');

@@ -6,10 +6,15 @@ import { effectiveEffects, instrumentPresets, presetById, type TrackEffects } fr
 import type { LearnTarget } from '../App';
 import { PianoRoll, measureMarkers, noteName, pressKey } from './PianoRoll';
 import { DirectorPanel } from './DirectorPanel';
+import { DeviceDiagnostics, type HardwareInfo } from './DeviceDiagnostics';
+import { drumTrack } from '../midi/routing';
 import './studio.css';
 import './studio-v2.css';
+import './studio-v21.css';
 
 export interface StudioViewProps {
+  revisionReview?: ReactNode;
+  mixReview?: ReactNode;
   project: Project;
   projects: Project[];
   trackId: string;
@@ -22,6 +27,7 @@ export interface StudioViewProps {
   deviceId: string;
   midiStatus: string;
   midiSignal: string;
+  hardware: HardwareInfo;
   currentNotes: number[];
   recordingNotes: Note[];
   message: string;
@@ -36,6 +42,7 @@ export interface StudioViewProps {
   actions: {
     connectMidi: () => void;
     selectDevice: (id: string) => void;
+    selectPadTrack: (id: string) => void;
     selectTrack: (id: string) => void;
     replaceNotes: (id: string, notes: Note[]) => void;
     changeTrack: (id: string, patch: Partial<Omit<Track, 'id' | 'notes'>>) => void;
@@ -360,13 +367,19 @@ function guideSeen() {
 
 export function StudioView(props: StudioViewProps) {
   const { project, projects, trackId, position, mode, countingIn, metronome, countIn, devices, deviceId, midiStatus,
-    midiSignal, currentNotes, recordingNotes, message, exporting, saveState, legacy, learning, bindings, canUndo, canRedo, actions } = props;
+    midiSignal, hardware, currentNotes, recordingNotes, message, exporting, saveState, legacy, learning, bindings,
+    canUndo, canRedo, actions } = props;
   const [guide, setGuide] = useState(() => !guideSeen());
   const [showKeys, setShowKeys] = useState(false);
   const [style, setStyle] = useState<keyof typeof STYLES>('chill');
   const [view, setView] = useState<'play' | 'compose' | 'mix'>('compose');
   const [director, setDirector] = useState(false);
   const [learnTarget, setLearnTarget] = useState<LearnTarget>('tone');
+  const [diagnostics, setDiagnostics] = useState(false);
+  const padTrack = drumTrack(project, hardware.padTrack);
+  const padStatus = padTrack
+    ? padTrack.name + (padTrack.locked ? ' · 已锁定，仅监听' : ' · 试听及录制')
+    : hardware.padTrack === 'off' ? '已关闭 Pad 路由' : '暂无可用鼓轨';
   const [favorites, setFavorites] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem('midi-studio.favorite-presets') || '[]'); } catch { return []; }
   });
@@ -439,6 +452,7 @@ export function StudioView(props: StudioViewProps) {
           setDirector(false);
         }}>{label}</button>)}
       <button className="button director-launch" aria-expanded={director} onClick={() => { setView('compose'); setDirector(!director); }}>Music Director</button>
+      {props.revisionReview}
     </nav>
 
     <div className="transport" aria-label="传输控制">
@@ -493,6 +507,9 @@ export function StudioView(props: StudioViewProps) {
               <button className="button input-connect" onClick={actions.connectMidi}>{connected ? '断开 MIDI' : '连接 MIDI'}</button>
               <button className="button" onClick={actions.testSound}>测试声音</button>
             </div>
+            <button type="button" className="button hardware-diagnostics-toggle" onClick={() => setDiagnostics(true)}>硬件诊断</button>
+            {diagnostics && <DeviceDiagnostics hardware={hardware} peak={props.peak} padStatus={padStatus}
+              close={() => setDiagnostics(false)} connect={actions.connectMidi} testSound={actions.testSound} />}
             <button className="button screen-toggle" aria-expanded={showKeys} onClick={() => setShowKeys(value => !value)}><Icon type="keyboard" />屏幕琴键</button>
             <details className="learn-menu">
               <summary>MIDI Learn</summary>
@@ -502,6 +519,18 @@ export function StudioView(props: StudioViewProps) {
               <button className="button" onClick={() => actions.learn(learning ? null : learnTarget)}>{learning ? '取消绑定' : '开始绑定'}</button>
               {learning && <p>请{learning.startsWith('pad-') ? '按一下打击垫' : '转动想绑定的旋钮'}。</p>}
               <ul>{Object.entries(bindings).map(([key, value]) => <li key={key}>{key} · {learnLabels[value]}</li>)}</ul>
+              <label className="pad-routing-label" htmlFor="pad-track-select">Pad 鼓轨</label>
+              <select id="pad-track-select" data-testid="pad-track-select" value={hardware.padTrack}
+                disabled={mode === 'recording'}
+                onChange={event => actions.selectPadTrack(event.target.value)}>
+                <option value="auto">自动选择第一个鼓轨</option>
+                <option value="off">关闭 Pad 路由</option>
+                {!padTrack && hardware.padTrack !== 'auto' && hardware.padTrack !== 'off' &&
+                  <option value={hardware.padTrack}>原鼓轨不可用</option>}
+                {project.tracks.filter(item => item.instrument === 'drums')
+                  .map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+              </select>
+              <p className="pad-routing-status">{padStatus}</p>
             </details>
           </div>
         </section>
@@ -567,6 +596,7 @@ export function StudioView(props: StudioViewProps) {
         </section>}
         {view !== 'compose' && <EffectRack track={track} actions={actions} exporting={exporting} />}
         <Mixer project={project} trackId={track.id} peak={props.peak} actions={actions} />
+        {view !== 'compose' && props.mixReview}
       </div>
 
       {director && <DirectorPanel key={project.id} project={project} trackId={track.id}

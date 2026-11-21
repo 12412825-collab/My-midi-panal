@@ -221,6 +221,17 @@ export function createStudioRepository(config) {
     return revision ? snapshot(id, revision, directory) : undefined;
   }
 
+  async function getRevision(id) {
+    const directory = await revisions(id);
+    if (!directory) return undefined;
+    let head = 0;
+    for (const name of await readdir(directory)) {
+      const match = revisionFile.exec(name);
+      if (match) head = Math.max(head, Number(match[1]));
+    }
+    return head || undefined;
+  }
+
   async function list() {
     const catalog = await managedDirectory(config, 'projects', ['my-songs'], false);
     if (!catalog) return [];
@@ -323,7 +334,7 @@ export function createStudioRepository(config) {
     throw new StudioStorageError(409, '同名导出文件过多，请换一个文件名');
   }
 
-  return { get, list, getActive, setActive, save, history, restore, exportFile };
+  return { get, getRevision, list, getActive, setActive, save, history, restore, exportFile };
 }
 
 async function rawBody(request, limit) {
@@ -380,7 +391,7 @@ export function createStorageHandler(config) {
         const data = await rawBody(request, exportLimit);
         reply(response, await repository.exportFile(url.searchParams.get('name'), url.searchParams.get('kind'), data), 201);
       } else {
-        const match = /^\/api\/studio\/projects\/([^/]+)(?:\/(history|restore))?$/.exec(route);
+        const match = /^\/api\/studio\/projects\/([^/]+)(?:\/(revision|history|restore))?$/.exec(route);
         if (!match) throw new StudioStorageError(404, '接口不存在');
         let id;
         try { id = checkedId(decodeURIComponent(match[1])); }
@@ -396,6 +407,10 @@ export function createStorageHandler(config) {
           reply(response, await repository.save(id, baseRevision, project, {
             allowUnlock: true, operation: migration === true ? 'migration' : 'save',
           }), baseRevision === 0 ? 201 : 200);
+        } else if (action === 'revision' && method === 'GET') {
+          const revision = await repository.getRevision(id);
+          if (!revision) throw new StudioStorageError(404, '工程不存在');
+          reply(response, { revision });
         } else if (action === 'history' && method === 'GET') reply(response, await repository.history(id));
         else if (action === 'restore' && method === 'POST') {
           const { baseRevision, revision } = await requestJson(request);
