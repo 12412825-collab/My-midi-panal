@@ -54,7 +54,7 @@ export const styleRecipes: readonly StyleRecipe[] = [
     genre: 'Dream Pop', moods: ['dreamy', 'wistful'], energy: .46,
     bpm: 107, tempoRange: [84, 126], key: 'A', mode: 'major', chords: ['Aadd9', 'E/G#', 'F#m7', 'Dmaj7'],
     groove: 'half-time', swing: .04, humanize: .21, bassMode: 'sparse', harmonyPattern: 'arpeggio',
-    density: .64, arrangement: 'build', referenceAesthetic: 'Jangling chorus guitar, airy pad, clear melodic line, warm low end and spacious tails.',
+    density: .64, arrangement: 'veil', referenceAesthetic: 'Jangling 3+3+2 chorus guitar, long bass, spacious half-time snare and an airy motif with breathing room.',
     parts: [['drums', 'lo-fi-drums', 16], ['bass', 'round-bass', 16], ['clean-guitar', 'chorus-guitar', 27, { reverb: .47 }], ['lead', 'glass-synth', 19], ['texture', 'wide-pad', 22]],
   }),
   recipe({
@@ -62,7 +62,7 @@ export const styleRecipes: readonly StyleRecipe[] = [
     genre: 'Shoegaze', moods: ['hazy', 'yearning'], energy: .72,
     bpm: 121, tempoRange: [93, 148], key: 'D', mode: 'major', chords: ['Dadd9', 'A', 'Bm7', 'Gmaj7'],
     groove: 'straight-rock', swing: 0, humanize: .24, bassMode: 'driving', harmonyPattern: 'strum',
-    density: .82, arrangement: 'build', referenceAesthetic: 'Sustained and widened fuzzy layers swell into a strong chorus over a clear, grounding rhythm section.',
+    density: .82, arrangement: 'wall', referenceAesthetic: 'Sparse intro gives way to sustained fuzzy chords, rising drums and driving repeated-root bass before a quieter return.',
     parts: [['drums', 'post-punk-drums', 19], ['bass', 'round-bass', 17], ['clean-guitar', 'chorus-guitar', 15], ['fuzz-guitar', 'fuzz-guitar', 29, { gainDb: -14, reverb: .55 }], ['lead', 'glass-synth', 12], ['texture', 'wide-pad', 8]],
   }),
   recipe({
@@ -103,7 +103,7 @@ export const styleRecipes: readonly StyleRecipe[] = [
     genre: 'Neo Soul', moods: ['warm', 'silky'], energy: .48,
     bpm: 88, tempoRange: [66, 110], key: 'Ab', mode: 'major', chords: ['Abmaj9', 'Fm9', 'Bbm9', 'Eb9'],
     groove: 'funk', swing: .18, humanize: .3, bassMode: 'syncopated', harmonyPattern: 'syncopated',
-    density: .63, arrangement: 'pulse', referenceAesthetic: 'Extended electric-piano harmony, unhurried syncopated bass, pulled-back drums and a soft answering motif.',
+    density: .63, arrangement: 'pocket', referenceAesthetic: 'Rootless electric-piano extensions, laid-back sixteenths and a syncopated bass line with a muted-guitar answer.',
     parts: [['drums', 'lo-fi-drums', 19], ['bass', 'round-bass', 24], ['harmony', 'warm-ep', 32], ['counter', 'muted-guitar', 15], ['texture', 'dusk-pad', 10]],
   }),
   recipe({
@@ -175,6 +175,24 @@ const structures: Record<ArrangementId, readonly [string, number, number, (reado
   pulse: [['Intro', .25, .46, ['drums', 'bass', 'harmony', 'texture']], ['Main', .75, .81], ['Variation', 1, 1]],
   arc: [['Intro', .25, .32, ['harmony', 'lead', 'texture']], ['Main', .75, .83], ['Outro', 1, .42, ['bass', 'harmony', 'lead', 'texture']]],
   solo: [['Theme', .5, .59], ['Variation', 1, .85]],
+  veil: [
+    ['Veil', .25, .34, ['clean-guitar', 'texture']],
+    ['Half-Time', .5, .6],
+    ['Bloom', .75, .82],
+    ['Drift', 1, .48, ['bass', 'clean-guitar', 'lead', 'texture']],
+  ],
+  wall: [
+    ['Hush', .25, .40, ['drums', 'bass', 'clean-guitar', 'texture']],
+    ['Swell', .5, .66],
+    ['Wall', .875, 1],
+    ['Release', 1, .36, ['clean-guitar', 'texture']],
+  ],
+  pocket: [
+    ['Pocket', .25, .42, ['drums', 'bass', 'harmony']],
+    ['Response', .5, .68, ['drums', 'bass', 'harmony', 'counter']],
+    ['Lift', .75, .9],
+    ['Settle', 1, .64, ['drums', 'bass', 'harmony', 'counter']],
+  ],
 };
 
 export function planSections(arrangement: ArrangementId, bars: number, parts: readonly DirectorPart[]): Section[] {

@@ -5,7 +5,7 @@ export type Mode = 'major' | 'minor' | 'dorian' | 'mixolydian';
 export type Groove = 'straight-rock' | 'four-on-floor' | 'half-time' | 'lofi' | 'shuffle' | 'brush-swing' | 'ambient' | 'cinematic' | 'funk';
 export type HarmonyPattern = 'arpeggio' | 'strum' | 'comping' | 'sustain' | 'syncopated' | 'riff';
 export type BassMode = 'driving' | 'sparse' | 'syncopated' | 'walking';
-export type ArrangementId = 'build' | 'trio' | 'pulse' | 'arc' | 'solo';
+export type ArrangementId = 'build' | 'trio' | 'pulse' | 'arc' | 'solo' | 'veil' | 'wall' | 'pocket';
 
 export interface DirectorPart {
   role: DirectorRole;

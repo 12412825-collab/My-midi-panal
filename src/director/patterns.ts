@@ -1,5 +1,6 @@
 import { BAR, PPQ } from '../project/model';
 import { mod12 } from './harmony';
+import { composeSignaturePhrase } from './phrases';
 import type { DirectorPart, Section, StyleSpec } from './types';
 import { parseChord } from './validation.mjs';
 
@@ -181,7 +182,8 @@ export function composeBar(spec: StyleSpec, part: DirectorPart, section: Section
   const events: { start: number; pitch: number; duration: number; velocity: number }[] = [];
   const add: AddNote = (step, pitch, duration, velocity) => {
     const character = (random() - .5) * spec.humanize;
-    const swing = step % 4 === 2 ? spec.swing * STEP : 0;
+    const swingUnit = spec.groove === 'brush-swing' ? STEP * 2 : STEP;
+    const swing = step % 4 === 2 ? spec.swing * swingUnit : 0;
     const drift = step === 0 ? 0 : Math.round(character * 34);
     const start = Math.min(BAR - 1, Math.max(0, Math.round(step * STEP + swing + drift)));
     const strength = Math.round(velocity * velocityScale + character * 20);
@@ -192,13 +194,20 @@ export function composeBar(spec: StyleSpec, part: DirectorPart, section: Section
       velocity: Math.min(127, Math.max(1, strength)),
     });
   };
-  if (part.role === 'drums') drums(spec, section, bar, highEnergy, variant, add);
-  else if (part.role === 'bass') bass(spec, chord, following, bar, highEnergy, variant, add);
-  else if (part.role === 'lead' || part.role === 'counter') theme(chord, part, section, bar, variant, add);
-  else {
-    harmonize(spec, part, section, chord, previous, symbol, bar, highEnergy, variant, add);
-    if (part.role === 'harmony' && (spec.arrangement === 'trio' || spec.arrangement === 'solo') && bar % 4 !== 3) {
-      theme(chord, part, section, bar, variant, add);
+  const styled = composeSignaturePhrase({
+    spec, part, section, bar, variant, chord, following, add, pitch: targetPitch,
+    guitar: () => guitarVoicing(chord, symbol),
+    keys: center => chordVoicing(chord, previous, center),
+  });
+  if (!styled) {
+    if (part.role === 'drums') drums(spec, section, bar, highEnergy, variant, add);
+    else if (part.role === 'bass') bass(spec, chord, following, bar, highEnergy, variant, add);
+    else if (part.role === 'lead' || part.role === 'counter') theme(chord, part, section, bar, variant, add);
+    else {
+      harmonize(spec, part, section, chord, previous, symbol, bar, highEnergy, variant, add);
+      if (part.role === 'harmony' && (spec.arrangement === 'trio' || spec.arrangement === 'solo') && bar % 4 !== 3) {
+        theme(chord, part, section, bar, variant, add);
+      }
     }
   }
   return events.sort((a, b) => a.start - b.start || a.pitch - b.pitch);

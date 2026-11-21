@@ -13,7 +13,7 @@ const modes = ['major', 'minor', 'dorian', 'mixolydian'];
 const grooves = ['straight-rock', 'four-on-floor', 'half-time', 'lofi', 'shuffle', 'brush-swing', 'ambient', 'cinematic', 'funk'];
 const bassModes = ['driving', 'sparse', 'syncopated', 'walking'];
 const harmonyPatterns = ['arpeggio', 'strum', 'comping', 'sustain', 'syncopated', 'riff'];
-const arrangements = ['build', 'trio', 'pulse', 'arc', 'solo'];
+const arrangements = ['build', 'trio', 'pulse', 'arc', 'solo', 'veil', 'wall', 'pocket'];
 const effects = ['tone', 'warmth', 'chorus', 'delay', 'drive', 'dynamics'];
 
 export function pitchClass(root) {
