@@ -3,6 +3,7 @@
 import { Context as ToneContext } from "tone/build/esm/core/context/Context.js";
 import type { Project } from "../project/model";
 import { AudioGraph } from "./mix";
+import { loadStudioSamples, type StudioSamples } from "./samples";
 import { loadPiano, type Samples, type Voice } from "./voices";
 
 export type AudioInput =
@@ -18,6 +19,7 @@ export class AudioEngine {
   private project: Project | null = null;
   private wakePromise: Promise<void> | null = null;
   private samples: Samples = new Map();
+  private studioSamples: StudioSamples = [];
   private readonly live = new Set<PlayingNote>();
   private readonly scheduled = new Set<Voice>();
   private readonly held = new Map<number, PlayingNote>();
@@ -29,6 +31,7 @@ export class AudioEngine {
 
   get running(): boolean { return this.context?.state === "running"; }
   get now(): number { return this.context?.immediate() ?? 0; }
+  get contextState(): AudioContextState | "not-started" { return this.context?.state ?? "not-started"; }
 
   unlock(): Promise<void> {
     if (this.running) return Promise.resolve();
@@ -43,6 +46,9 @@ export class AudioEngine {
         if (this.context !== tone) return;
         this.samples = samples;
         this.pianoSource = samples.size ? "sampled" : "synthesized";
+      });
+      void loadStudioSamples(native).then(samples => {
+        if (this.context === tone) this.studioSamples = samples;
       });
     }
     const tone = this.context;
@@ -95,7 +101,7 @@ export class AudioEngine {
       else previous.voice.release(at);
     }
     if (event.kind !== "on" || releasing) return;
-    const voice = this.graph.play(trackId, event.pitch, event.velocity, at, this.samples);
+    const voice = this.graph.play(trackId, event.pitch, event.velocity, at, this.samples, this.studioSamples);
     if (!voice) return;
     const bend = this.bends.get(event.channel);
     const modulation = this.modulation.get(event.channel);
@@ -142,7 +148,7 @@ export class AudioEngine {
   }
 
   scheduleNote(trackId: string, pitch: number, velocity: number, at: number, duration: number): void {
-    const voice = this.graph?.play(trackId, pitch, velocity, at, this.samples);
+    const voice = this.graph?.play(trackId, pitch, velocity, at, this.samples, this.studioSamples);
     if (!voice) return;
     voice.release(at + duration);
     this.trackScheduled(voice);
@@ -176,6 +182,7 @@ export class AudioEngine {
     this.context = null;
     if (context) void context.close().catch(() => {}).finally(() => context.dispose());
     this.samples = new Map();
+    this.studioSamples = [];
     this.pianoSource = "loading";
   }
 

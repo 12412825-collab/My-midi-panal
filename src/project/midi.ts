@@ -7,6 +7,15 @@ import {
 import { RecordingEngine } from "./recording";
 
 const programs: Record<Instrument, number> = { grand: 0, electric: 4, pad: 89, soft: 88, bass: 33, lead: 81, drums: 0 };
+const gmPresets = new Map<number, { preset: string; instrument: Instrument }>([
+  [27, { preset: "clean-guitar", instrument: "lead" }],
+  [28, { preset: "muted-guitar", instrument: "lead" }],
+  [29, { preset: "overdrive-guitar", instrument: "lead" }],
+  [30, { preset: "fuzz-guitar", instrument: "lead" }],
+  [32, { preset: "upright-bass", instrument: "bass" }],
+]);
+const presetPrograms = new Map(Array.from(gmPresets, ([program, { preset }]) => [preset, program]));
+presetPrograms.set("chorus-guitar", 27);
 const melodicChannels = Array.from({ length: 16 }, (_, channel) => channel).filter((channel) => channel !== 9);
 const exactPrograms = new Map(
   Object.entries(programs)
@@ -175,8 +184,10 @@ function readPart(
     }
   }
   if (Array.from(held.values()).some((count) => count > 0)) warnings.add("缺少 Note Off 的音符已结束于原轨道末尾。");
+  const gmPreset = channel === 9 ? undefined : gmPresets.get(program);
   return {
-    instrument: instrumentFor(program, channel, warnings),
+    instrument: gmPreset?.instrument ?? instrumentFor(program, channel, warnings),
+    preset: gmPreset?.preset,
     notes: recorder.finish(toTick(terminalTick)),
     volume, pan, reverb,
   };
@@ -234,7 +245,8 @@ export function importMidi(bytes: ArrayBuffer): { project: Project; warnings: st
     }));
     const first = parts[0];
     const compatible = parts.every((part) =>
-      part.instrument === first.instrument && part.volume === first.volume && part.pan === first.pan && part.reverb === first.reverb,
+      part.instrument === first.instrument && part.preset === first.preset &&
+        part.volume === first.volume && part.pan === first.pan && part.reverb === first.reverb,
     );
     if (hasVoiceLanes && compatible && parts.length > 1) {
       first.notes = parts.flatMap((part) => part.notes).sort((a, b) => a.start - b.start);
@@ -243,6 +255,7 @@ export function importMidi(bytes: ArrayBuffer): { project: Project; warnings: st
     if (parts.length > 1) warnings.add("含多个 MIDI 通道的原始轨道已拆为独立轨道。");
     for (const part of parts) {
       const track = createTrack(project.tracks.length, part.instrument);
+      track.preset = part.preset;
       track.notes = part.notes;
       track.volume = part.volume ?? track.volume;
       track.pan = part.pan ?? track.pan;
@@ -297,6 +310,9 @@ function allocateLanes(project: Project): { groups: Lane[][]; ambiguous: boolean
 export function midiExportWarnings(project: Project): string[] {
   const warnings: string[] = [];
   if (project.tracks.some((track) => track.muted || track.solo)) warnings.push("MIDI 文件导出所有音符，静音与独奏只随工程或 WAV 保留。");
+  if (project.tracks.some((track) => track.preset || track.effects)) {
+    warnings.push("自定义音色和效果使用通用 MIDI 音色近似。完整音色与效果随 WAV 或工程保留。");
+  }
   if (allocateLanes(project).ambiguous) {
     warnings.push("没有可用的独立 MIDI 通道，同轨同音高的嵌套音符可能配对为不同的时长。");
   }
@@ -331,7 +347,7 @@ export function exportMidi(project: Project): Uint8Array<ArrayBuffer> {
       const track = midi.addTrack();
       track.name = midiName(source.name);
       track.channel = lane.channel;
-      track.instrument.number = programs[source.instrument];
+      track.instrument.number = (source.instrument === "drums" ? undefined : presetPrograms.get(source.preset ?? "")) ?? programs[source.instrument];
       track.addCC({ number: 7, ticks: 0, value: normalizedByte(source.volume * 127) });
       track.addCC({ number: 10, ticks: 0, value: normalizedByte(64 + source.pan * (source.pan < 0 ? 64 : 63)) });
       track.addCC({ number: 91, ticks: 0, value: normalizedByte(source.reverb * 127) });

@@ -1,4 +1,4 @@
-import type { TrackEffects } from "../project/instrument-presets";
+import type { InstrumentPreset, TrackEffects } from "../project/instrument-presets";
 
 const saturation = Float32Array.from({ length: 2049 }, (_, index) =>
   Math.tanh((index / 1024 - 1) * 1.85) / Math.tanh(1.85));
@@ -18,6 +18,9 @@ export class TrackProcessor {
   private readonly saturator: WaveShaperNode;
   private readonly driven: GainNode;
   private readonly dynamics: DynamicsCompressorNode;
+  private readonly cabinetLow: BiquadFilterNode;
+  private readonly cabinetHigh: BiquadFilterNode;
+  private readonly trim: GainNode;
   private readonly chorusMix: GainNode;
   private readonly delay: DelayNode;
   private readonly echo: GainNode;
@@ -48,8 +51,14 @@ export class TrackProcessor {
     this.warmth.connect(this.dry).connect(this.dynamics);
     this.warmth.connect(this.gainBeforeClip).connect(this.saturator).connect(this.driven).connect(this.dynamics);
 
+    this.cabinetLow = context.createBiquadFilter();
+    this.cabinetLow.type = "highpass";
+    this.cabinetLow.Q.value = .61;
+    this.cabinetHigh = context.createBiquadFilter();
+    this.cabinetHigh.type = "lowpass";
+    this.cabinetHigh.Q.value = .57;
     this.chorusMix = context.createGain();
-    this.dynamics.connect(this.chorusMix);
+    this.dynamics.connect(this.cabinetLow).connect(this.cabinetHigh).connect(this.chorusMix);
     this.delay = context.createDelay(3);
     this.echo = context.createGain();
     const damping = context.createBiquadFilter();
@@ -58,14 +67,16 @@ export class TrackProcessor {
     damping.Q.value = .22;
     this.feedback = context.createGain();
     this.output = context.createGain();
-    this.chorusMix.connect(this.output);
+    this.trim = context.createGain();
+    this.trim.connect(this.output);
+    this.chorusMix.connect(this.trim);
     this.chorusMix.connect(this.delay).connect(damping);
-    damping.connect(this.echo).connect(this.output);
+    damping.connect(this.echo).connect(this.trim);
     damping.connect(this.feedback).connect(this.delay);
     this.extraNodes.push(damping);
   }
 
-  sync(effects: Required<TrackEffects>, bpm: number, smooth: boolean): void {
+  sync(effects: Required<TrackEffects>, bpm: number, smooth: boolean, preset?: InstrumentPreset): void {
     const at = this.context.currentTime;
     change(this.input.frequency, Math.min(this.context.sampleRate * .46, 630 * 32 ** effects.tone), at, smooth);
     change(this.warmth.gain, effects.warmth * 4.5, at, smooth);
@@ -74,6 +85,11 @@ export class TrackProcessor {
     change(this.driven.gain, effects.drive * .60, at, smooth);
     change(this.dynamics.threshold, -1 - effects.dynamics * 27, at, smooth);
     change(this.dynamics.ratio, 1 + effects.dynamics * 7, at, smooth);
+    const guitar = preset?.id.endsWith("-guitar");
+    const cabinetTop = preset?.id === "fuzz-guitar" ? 4950 : preset?.id === "overdrive-guitar" ? 5350 : 7200;
+    change(this.cabinetLow.frequency, guitar ? 91 : 12, at, smooth);
+    change(this.cabinetHigh.frequency, Math.min(this.context.sampleRate * .49, guitar ? cabinetTop : 22000), at, smooth);
+    change(this.trim.gain, 10 ** ((preset?.trimDb ?? 0) / 20), at, smooth);
     if (effects.chorus && !this.modulator) this.createChorus();
     if (this.chorusWet) change(this.chorusWet.gain, effects.chorus * .47, at, smooth);
     change(this.delay.delayTime, 45 / bpm, at, smooth);
@@ -85,7 +101,7 @@ export class TrackProcessor {
     this.modulator?.stop();
     this.modulator?.disconnect();
     for (const node of [this.input, this.warmth, this.dry, this.gainBeforeClip, this.saturator,
-      this.driven, this.dynamics, this.chorusMix, this.delay, this.echo, this.feedback,
+      this.driven, this.dynamics, this.cabinetLow, this.cabinetHigh, this.chorusMix, this.delay, this.echo, this.feedback, this.trim,
       this.output, ...this.extraNodes]) node.disconnect();
   }
 
@@ -108,7 +124,7 @@ export class TrackProcessor {
       const mix = context.createGain();
       mix.gain.value = .61;
       lfo.connect(mod).connect(delay.delayTime);
-      this.dynamics.connect(delay).connect(pan).connect(mix).connect(wet);
+      this.cabinetHigh.connect(delay).connect(pan).connect(mix).connect(wet);
       this.extraNodes.push(delay, mod, pan, mix);
     }
     lfo.start();

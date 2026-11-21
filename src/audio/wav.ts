@@ -2,6 +2,7 @@ import { projectEnd, tickToSeconds, type Project } from "../project/model";
 import { effectiveEffects } from "../project/instrument-presets";
 import { AudioGraph } from "./mix";
 import { compileSegment } from "./playback";
+import { familyFor, loadStudioSamples, type SampleFamily } from "./samples";
 import { loadPiano } from "./voices";
 
 export const WAV_MAX_SECONDS = 480;
@@ -90,30 +91,38 @@ export function planWav(project: Project, options: WavOptions) {
   return { selection: { ...project, tracks }, length: Math.ceil(duration * sampleRate), end, scale, masterLimit: !stemIds };
 }
 
-async function renderBuffer(project: Project, options: WavOptions): Promise<AudioBuffer> {
+export async function renderAudioBuffer(
+  project: Project, options: WavOptions, renderRate = sampleRate, maxSeconds = Number.POSITIVE_INFINITY,
+): Promise<AudioBuffer> {
   const { selection, length, end, scale, masterLimit } = planWav(project, options);
-  const context = new OfflineAudioContext(channels, length, sampleRate);
+  const frames = renderRate === sampleRate ? length : Math.ceil(length / sampleRate * renderRate);
+  const renderLength = Math.min(frames, Math.ceil(maxSeconds * renderRate));
+  const context = new OfflineAudioContext(channels, renderLength, renderRate);
   const graph = new AudioGraph(context, false, masterLimit);
   graph.sync(selection);
-  const needsPiano = selection.tracks.some(track => track.instrument === "grand" && track.notes.length);
-  const samples = needsPiano ? await loadPiano(context) : new Map<number, AudioBuffer>();
-  for (const event of compileSegment(selection, 0, end, false)) {
+  const active = selection.tracks.filter(track => track.notes.length);
+  const families = new Set(active.map(familyFor).filter((family): family is SampleFamily => family !== undefined));
+  const [samples, studioSamples] = await Promise.all([
+    active.some(track => track.instrument === "grand") ? loadPiano(context) : new Map<number, AudioBuffer>(),
+    loadStudioSamples(context, families),
+  ]);
+  for (const event of compileSegment(selection, 0, Math.min(end, maxSeconds / scale), false)) {
     if (event.kind !== "note") continue;
-    graph.play(event.trackId, event.pitch, event.velocity, event.tick * scale, samples)
+    graph.play(event.trackId, event.pitch, event.velocity, event.tick * scale, samples, studioSamples)
       ?.release((event.tick + event.duration) * scale);
   }
   return context.startRendering();
 }
 
 export async function renderWav(project: Project, options: WavOptions = {}): Promise<WavRender> {
-  const buffer = await renderBuffer(project, options);
+  const buffer = await renderAudioBuffer(project, options);
   return { ...inspectMix(buffer), bytes: encodeWav(buffer) };
 }
 
 export async function measureMix(project: Project, options: WavOptions = {}): Promise<MixMeasurement> {
-  return inspectMix(await renderBuffer(project, options));
+  return inspectMix(await renderAudioBuffer(project, options));
 }
 
 export async function exportWav(project: Project, options: WavOptions = {}): Promise<Uint8Array<ArrayBuffer>> {
-  return encodeWav(await renderBuffer(project, options));
+  return encodeWav(await renderAudioBuffer(project, options));
 }

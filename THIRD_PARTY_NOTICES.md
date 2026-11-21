@@ -6,12 +6,16 @@
 
 **Salamander Grand Piano（Yamaha C5）** 由 **Alexander Holm** 录制，采用 **Creative Commons Attribution 3.0 Unported（CC BY 3.0）** 许可。[Tone.js 镜像的原作者说明](https://github.com/Tonejs/audio/blob/master/salamander/README) · [CC BY 3.0 许可](https://creativecommons.org/licenses/by/3.0/) · [许可原文](https://creativecommons.org/licenses/by/3.0/legalcode)
 
-`public/sounds/grand/` 包含 11 个来自 Tone.js 音频镜像的原样 MP3：
+工作根的 `assets/samples/grand/` 包含 11 个来自 Tone.js 音频镜像的原样 MP3。
 
 - `A0.mp3`、`C2.mp3`、`Fs2.mp3`、`C3.mp3`、`Fs3.mp3`、`C4.mp3`
 - `Fs4.mp3`、`C5.mp3`、`Fs5.mp3`、`C6.mp3`、`C7.mp3`
 
-面板在运行时用这些原录音为相邻音高变调，并根据力度调整音量。分发这些 MP3 或分享使用其录音的作品时，保留曲集、录音者、来源和许可链接，有改动时注明。其他内置合成器与鼓组配方、伴奏及演示旋律均为本项目编写。
+面板在运行时用这些原录音为相邻音高变调，并根据力度调整音量。分发这些 MP3 或分享使用其录音的作品时，保留曲集、录音者、来源和许可链接，有改动时注明。
+
+## 2.1 新增采样
+
+Shinyguitar、Growlybass、Swirly Drums、VSCO 2 CE 和 VCSL 的 31 份原始 WAV 采用 CC0 1.0。每份文件的上游提交、录音归属、源地址、大小和校验值见 [本地资源清单](src/audio/studio21-assets.json)。来源说明与合成近似项目见 [音色技术说明](SOUND_QUALITY_21.md)。
 
 ## 浏览器运行时软件
 

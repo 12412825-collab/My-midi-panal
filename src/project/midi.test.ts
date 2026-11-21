@@ -40,6 +40,19 @@ describe("Standard MIDI files", () => {
     expect(imported.tracks[3]).toMatchObject({ instrument: "drums", notes: [{ pitch: 36, start: BAR, duration: 90, velocity: 115 }] });
   });
 
+  it("uses General MIDI guitar and upright bass programs while warning about studio-specific effects", () => {
+    const source = createProject();
+    Object.assign(source.tracks[0], { instrument: "lead", preset: "chorus-guitar" });
+    Object.assign(source.tracks[1], { instrument: "lead", preset: "overdrive-guitar" });
+    Object.assign(source.tracks[2], { instrument: "bass", preset: "upright-bass" });
+    const bytes = exportMidi(source);
+    const changes = parseMidi(bytes).tracks.flat().filter(event => event.type === "programChange");
+    expect(changes.map(event => event.programNumber).slice(0, 3)).toEqual([27, 29, 32]);
+    expect(importMidi(bytes.buffer).project.tracks.map(track => track.preset).slice(0, 3))
+      .toEqual(["clean-guitar", "overdrive-guitar", "upright-bass"]);
+    expect(midiExportWarnings(source).join(" ")).toMatch(/通用 MIDI 音色近似/);
+  });
+
   it("flattens a tempo map and pedal against elapsed time; flags controllers and irregular time signatures", () => {
     const data: MidiData = {
       header: { format: 1, numTracks: 2, ticksPerBeat: 480 },

@@ -1,6 +1,7 @@
 import type { Project, Track } from "../project/model";
 import { effectiveEffects, presetById } from "../project/instrument-presets";
 import { TrackProcessor } from "./effects";
+import type { StudioSamples } from "./samples";
 import { startVoice, type Samples, type Voice } from "./voices";
 
 interface Channel {
@@ -84,7 +85,9 @@ export class AudioGraph {
       const channel = existing ?? this.connect(track);
       this.channels.set(track.id, channel);
       channel.track = track;
-      channel.processor.sync(effectiveEffects(track), project.bpm, Boolean(existing) && this.meters);
+      const preset = presetById(track.preset);
+      channel.processor.sync(effectiveEffects(track), project.bpm, Boolean(existing) && this.meters,
+        preset?.instrument === track.instrument ? preset : undefined);
       const audible = !track.muted && (!anySolo || track.solo);
       const fader = audible ? track.volume ** 1.22 : 0;
       if (existing && this.meters) {
@@ -99,12 +102,12 @@ export class AudioGraph {
     }
   }
 
-  play(trackId: string, pitch: number, velocity: number, at: number, samples: Samples): Voice | null {
+  play(trackId: string, pitch: number, velocity: number, at: number, samples: Samples, studio: StudioSamples = []): Voice | null {
     const channel = this.channels.get(trackId);
     if (!channel) return null;
     const preset = presetById(channel.track.preset);
     return startVoice(this.context, channel.processor.input, channel.track.instrument, pitch, velocity, at, samples,
-      preset?.instrument === channel.track.instrument ? preset.id : undefined);
+      preset?.instrument === channel.track.instrument ? preset.id : undefined, studio);
   }
 
   click(accented: boolean, at: number): Voice {
