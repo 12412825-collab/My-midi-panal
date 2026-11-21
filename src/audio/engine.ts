@@ -23,6 +23,8 @@ export class AudioEngine {
   private readonly held = new Map<number, PlayingNote>();
   private readonly sustained = new Set<PlayingNote>();
   private readonly pedal = new Set<number>();
+  private readonly bends = new Map<number, number>();
+  private readonly modulation = new Map<number, number>();
   pianoSource: "loading" | "sampled" | "synthesized" = "loading";
 
   get running(): boolean { return this.context?.state === "running"; }
@@ -95,6 +97,10 @@ export class AudioEngine {
     if (event.kind !== "on" || releasing) return;
     const voice = this.graph.play(trackId, event.pitch, event.velocity, at, this.samples);
     if (!voice) return;
+    const bend = this.bends.get(event.channel);
+    const modulation = this.modulation.get(event.channel);
+    if (bend) voice.bend?.(bend, at);
+    if (modulation) voice.modulate?.(modulation, at);
     const note: PlayingNote = { channel: event.channel, trackId, voice };
     if (this.live.size >= 64) this.live.values().next().value?.voice.cut(at);
     this.live.add(note);
@@ -106,6 +112,24 @@ export class AudioEngine {
     };
   }
 
+  pitchBend(channel: number, value: number): void {
+    if (!Number.isFinite(value)) return;
+    const cents = (Math.max(0, Math.min(16383, value)) - 8192) / 8192 * 200;
+    if (cents) this.bends.set(channel, cents);
+    else this.bends.delete(channel);
+    const at = this.now + .003;
+    for (const note of this.live) if (note.channel === channel) note.voice.bend?.(cents, at);
+  }
+
+  modulate(channel: number, value: number): void {
+    if (!Number.isFinite(value)) return;
+    const cents = Math.max(0, Math.min(127, value)) / 127 * 26;
+    if (cents) this.modulation.set(channel, cents);
+    else this.modulation.delete(channel);
+    const at = this.now + .003;
+    for (const note of this.live) if (note.channel === channel) note.voice.modulate?.(cents, at);
+  }
+
   panic(): void {
     const at = this.now;
     for (const note of this.live) note.voice.cut(at);
@@ -113,6 +137,8 @@ export class AudioEngine {
     this.held.clear();
     this.sustained.clear();
     this.pedal.clear();
+    this.bends.clear();
+    this.modulation.clear();
   }
 
   scheduleNote(trackId: string, pitch: number, velocity: number, at: number, duration: number): void {

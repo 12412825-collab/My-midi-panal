@@ -1,8 +1,11 @@
 import type { Project, Track } from "../project/model";
+import { effectiveEffects, presetById } from "../project/instrument-presets";
+import { TrackProcessor } from "./effects";
 import { startVoice, type Samples, type Voice } from "./voices";
 
 interface Channel {
   track: Track;
+  processor: TrackProcessor;
   fader: GainNode;
   pan: StereoPannerNode;
   send: GainNode;
@@ -41,7 +44,7 @@ export class AudioGraph {
   private readonly channels = new Map<string, Channel>();
   private readonly measurement = new Float32Array(512);
 
-  constructor(readonly context: BaseAudioContext, private readonly meters: boolean) {
+  constructor(readonly context: BaseAudioContext, private readonly meters: boolean, limitMaster = true) {
     const destination = context.destination;
     this.master = context.createGain();
     this.reverb = context.createConvolver();
@@ -51,16 +54,16 @@ export class AudioGraph {
     this.reverb.connect(this.wet).connect(this.master);
     const limiter = context.createDynamicsCompressor();
     this.limiter = limiter;
-    limiter.threshold.value = -12;
+    limiter.threshold.value = limitMaster ? -12 : 0;
     limiter.knee.value = 14;
-    limiter.ratio.value = 8;
+    limiter.ratio.value = limitMaster ? 8 : 1;
     limiter.attack.value = .008;
     limiter.release.value = .11;
-    this.master.connect(limiter);
+    const output = this.master.connect(limiter);
     if (meters) {
       this.masterMeter = makeMeter(context);
-      limiter.connect(this.masterMeter).connect(destination);
-    } else limiter.connect(destination);
+      output.connect(this.masterMeter).connect(destination);
+    } else output.connect(destination);
   }
 
   sync(project: Project): void {
@@ -81,6 +84,7 @@ export class AudioGraph {
       const channel = existing ?? this.connect(track);
       this.channels.set(track.id, channel);
       channel.track = track;
+      channel.processor.sync(effectiveEffects(track), project.bpm, Boolean(existing) && this.meters);
       const audible = !track.muted && (!anySolo || track.solo);
       const fader = audible ? track.volume ** 1.22 : 0;
       if (existing && this.meters) {
@@ -98,7 +102,9 @@ export class AudioGraph {
   play(trackId: string, pitch: number, velocity: number, at: number, samples: Samples): Voice | null {
     const channel = this.channels.get(trackId);
     if (!channel) return null;
-    return startVoice(this.context, channel.fader, channel.track.instrument, pitch, velocity, at, samples);
+    const preset = presetById(channel.track.preset);
+    return startVoice(this.context, channel.processor.input, channel.track.instrument, pitch, velocity, at, samples,
+      preset?.instrument === channel.track.instrument ? preset.id : undefined);
   }
 
   click(accented: boolean, at: number): Voice {
@@ -153,18 +159,20 @@ export class AudioGraph {
   }
 
   private connect(track: Track): Channel {
+    const processor = new TrackProcessor(this.context);
     const fader = this.context.createGain();
     const pan = this.context.createStereoPanner();
     const send = this.context.createGain();
     const meter = this.meters ? makeMeter(this.context) : undefined;
-    fader.connect(pan);
+    processor.output.connect(fader).connect(pan);
     pan.connect(send).connect(this.reverb);
     if (meter) pan.connect(meter).connect(this.master);
     else pan.connect(this.master);
-    return { track, fader, pan, send, meter };
+    return { track, processor, fader, pan, send, meter };
   }
 
   private disconnect(channel: Channel): void {
+    channel.processor.dispose();
     channel.fader.disconnect();
     channel.pan.disconnect();
     channel.send.disconnect();

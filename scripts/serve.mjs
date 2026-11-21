@@ -1,16 +1,22 @@
 import { spawn } from 'node:child_process';
 import { createReadStream, existsSync } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { appendFile, mkdir, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { studioPaths, studioPort } from './paths.mjs';
+import { createResourceHandler } from './resources.mjs';
+import { createStorageHandler } from './storage.mjs';
 
 const host = '127.0.0.1';
-const port = 17626;
+const port = studioPort();
 const address = host + ':' + port;
 const url = 'http://' + address + '/';
-const marker = 'midi-sketch-studio-v1';
+const marker = 'midi-sketch-studio-v2';
 const root = fileURLToPath(new URL('../dist', import.meta.url));
+const paths = studioPaths();
+const resources = createResourceHandler(paths);
+const storage = createStorageHandler({ ...paths, origin: url.slice(0, -1) });
 const open = process.argv.includes('--open');
 const mime = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -39,19 +45,36 @@ function launchBrowser() {
   child.unref();
 }
 
+async function logEvent(message) {
+  try {
+    await mkdir(paths.logs, { recursive: true });
+    await appendFile(path.join(paths.logs, 'studio.log'), new Date().toISOString() + ' ' + message + '\n');
+  } catch {
+    console.warn('Studio could not write to its log directory.');
+  }
+}
+
 const server = createServer(async (request, response) => {
   if (request.headers.host !== address) {
     response.writeHead(403).end();
-    return;
-  }
-  if (request.method !== 'GET' && request.method !== 'HEAD') {
-    response.writeHead(405, { Allow: 'GET, HEAD' }).end();
     return;
   }
   response.setHeader('X-Content-Type-Options', 'nosniff');
   response.setHeader('Cache-Control', 'no-cache');
   response.setHeader('Permissions-Policy', 'midi=(self)');
   response.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'");
+  try {
+    if (await resources(request, response) || await storage(request, response)) return;
+  } catch {
+    void logEvent('Local storage or asset request failed.');
+    if (!response.headersSent) response.writeHead(500);
+    response.end('The local Studio service could not complete the request.');
+    return;
+  }
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    response.writeHead(405, { Allow: 'GET, HEAD' }).end();
+    return;
+  }
   if (request.url === '/health') {
     response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     response.end(request.method === 'HEAD' ? undefined : marker);
@@ -107,5 +130,7 @@ server.on('error', async error => {
 
 server.listen(port, host, () => {
   console.log('MIDI Sketch Studio: ' + url);
+  console.log('Studio data: ' + paths.data);
+  void logEvent('Studio 2 listening on loopback port ' + port);
   if (open) launchBrowser();
 });

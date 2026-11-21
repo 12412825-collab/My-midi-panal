@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "id": "salamander-grand",
+  "name": "Salamander Grand Piano · Yamaha C5",
+  "author": "Alexander Holm",
+  "license": "CC-BY-3.0",
+  "source": "https://github.com/Tonejs/audio/blob/master/salamander/README",
+  "download": "https://tonejs.github.io/audio/salamander/",
+  "folder": "samples/grand",
+  "hashNote": "SHA-256 calculated from the verified V1 copies of Tone.js mirror files.",
+  "files": [
+    {"name":"A0.mp3","bytes":113969,"sha256":"f62d50bd977679e1316063866ece754604b8c214d73b7e3033372c75d9064c03"},
+    {"name":"C2.mp3","bytes":110357,"sha256":"7029a9e84f748433bc33d067ee13d37d0b866768f09ae6c7dac8e2e98e1e53ca"},
+    {"name":"C3.mp3","bytes":78036,"sha256":"bb70dd921d81b3dda561c19b5c029292ae5a6fba1947e364bf274218ce19a9d1"},
+    {"name":"C4.mp3","bytes":78718,"sha256":"689eaa4c2fd7f29a2cc0e386eec462156d523a87d701269e5e2458e66056f4f6"},
+    {"name":"C5.mp3","bytes":68920,"sha256":"2f5b0f7422063010fb379e684bfdf2daa3911dcd2251413d79fa2a53029fdc30"},
+    {"name":"C6.mp3","bytes":28065,"sha256":"0d3232edd13ba69fd5caf4a295060ae0fd533b8a1433ae0a038644d70715c907"},
+    {"name":"C7.mp3","bytes":18963,"sha256":"694b512fac99ba7f7290c045d9c18e94724a7ebcc319b937baabc62125814283"},
+    {"name":"Fs2.mp3","bytes":102320,"sha256":"dd34c708274eeba35da1fd99fc31ef904e390ff02f6864aefe8a13261f8a8327"},
+    {"name":"Fs3.mp3","bytes":77933,"sha256":"960fefd90f56608b7edf958dadfeca893cff5744ab9034d61e419401fe45ce9c"},
+    {"name":"Fs4.mp3","bytes":68219,"sha256":"613652f5c96e35736ce6a46bc4ddb6ba1076d1fb16a35a4c22c14e67efdde57c"},
+    {"name":"Fs5.mp3","bytes":51597,"sha256":"ed2fdf543274ea72ddd4eb634a16356531a5f4040b2a60d34fb12a5c72cbf22f"}
+  ]
+}

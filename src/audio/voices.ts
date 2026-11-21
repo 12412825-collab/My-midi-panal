@@ -3,6 +3,8 @@ import type { Instrument } from "../project/model";
 export interface Voice {
   release(time: number): void;
   cut(time: number): void;
+  bend?(cents: number, time: number): void;
+  modulate?(depth: number, time: number): void;
   onEnd?: () => void;
 }
 
@@ -73,9 +75,27 @@ const synths: Record<Exclude<Instrument, "drums">, SynthSpec> = {
   },
 };
 
+const variations: Record<string, SynthSpec> = {
+  "jazz-grand": { ...synths.grand, cutoff: 4400, decay: .70, release: .26 },
+  "soft-grand": { ...synths.grand, attack: .012, cutoff: 3500, decay: .82, release: .30 },
+  "warm-ep": { ...synths.electric, decay: .92, cutoff: 5600 },
+  "jazz-ep": { ...synths.electric, attack: .005, decay: .58, cutoff: 7100 },
+  "wide-pad": { ...synths.pad, attack: .20, release: .83 },
+  "dusk-pad": { ...synths.pad, attack: .38, cutoff: 1780, release: .90,
+    layers: [["triangle", 1, .65, -7], ["triangle", 1, .4, 8], ["sine", .5, .23]] },
+  "glass-synth": { ...synths.soft, attack: .015, decay: .48, release: .28, cutoff: 4500,
+    layers: [["sine", 1, .8], ["triangle", 2, .20], ["sine", 3.012, .14], ["sine", 4.92, .07]] },
+  "round-bass": { ...synths.bass, cutoff: 670, release: .20 },
+  "pulse-bass": { ...synths.bass, attack: .006, cutoff: 2100, decay: .32,
+    layers: [["triangle", 1, .65], ["sawtooth", 1, .29], ["sine", .5, .29]] },
+  "analog-lead": { ...synths.lead, cutoff: 4000, attack: .016, release: .26,
+    layers: [["sawtooth", 1, .48, -6], ["sawtooth", 1, .38, 7], ["square", 1, .16], ["sine", 2, .08]] },
+};
+
 interface Signal {
   sources: AudioScheduledSourceNode[];
   nodes: AudioNode[];
+  tuning: Array<{ parameter: AudioParam; cents: number }>;
 }
 
 function addOscillator(
@@ -98,6 +118,7 @@ function addOscillator(
   oscillator.start(time);
   signal.sources.push(oscillator);
   signal.nodes.push(gain);
+  signal.tuning.push({ parameter: oscillator.detune, cents: detune });
   return oscillator;
 }
 
@@ -109,8 +130,9 @@ function connectSynth(
   time: number,
   velocity: number,
   signal: Signal,
+  preset?: string,
 ): Shape {
-  const spec = synths[instrument];
+  const spec = variations[preset ?? ""] ?? synths[instrument];
   const filter = context.createBiquadFilter();
   filter.type = "lowpass";
   filter.frequency.value = Math.min((spec.cutoff + hz * 1.2) * (.47 + velocity * .53), context.sampleRate / 2 - 1);
@@ -137,6 +159,7 @@ function connectSample(
   velocity: number,
   samples: Samples,
   signal: Signal,
+  preset?: string,
 ): Shape | null {
   let closest = Number.POSITIVE_INFINITY;
   let buffer: AudioBuffer | undefined;
@@ -153,12 +176,101 @@ function connectSample(
   const filter = context.createBiquadFilter();
   filter.type = "lowpass";
   filter.Q.value = .30;
-  filter.frequency.value = Math.min(2700 + 15000 * velocity, context.sampleRate / 2 - 1);
+  const mellow = preset === "soft-grand";
+  const jazz = preset === "jazz-grand";
+  filter.frequency.value = Math.min(mellow ? 2100 + 8800 * velocity : jazz ? 2300 + 11600 * velocity
+    : 2700 + 15000 * velocity, context.sampleRate / 2 - 1);
   player.connect(filter).connect(output);
   player.start(time);
   signal.sources.push(player);
   signal.nodes.push(filter);
-  return { attack: .004, decay: .9, sustain: .96, release: .21, level: .63 };
+  signal.tuning.push({ parameter: player.detune, cents: 0 });
+  return {
+    attack: mellow ? .012 : .004, decay: .9, sustain: .96,
+    release: mellow ? .30 : jazz ? .27 : .21, level: .63,
+  };
+}
+
+const stringRecipes = {
+  "chorus-guitar": { length: 2.25, damping: .9952, smooth: .49, pick: .14, cutoff: 5300, body: 196, tail: .17, level: .46 },
+  "fuzz-guitar": { length: 2.75, damping: .9974, smooth: .36, pick: .17, cutoff: 6600, body: 280, tail: .21, level: .41 },
+  "muted-guitar": { length: .65, damping: .965, smooth: .51, pick: .20, cutoff: 4100, body: 212, tail: .085, level: .50 },
+  "upright-bass": { length: 2.35, damping: .9935, smooth: .65, pick: .29, cutoff: 1430, body: 137, tail: .18, level: .60 },
+};
+
+type StringRecipe = keyof typeof stringRecipes;
+const strings = new WeakMap<BaseAudioContext, Map<string, AudioBuffer>>();
+
+function stringMode(preset?: string): StringRecipe | undefined {
+  return preset && Object.hasOwn(stringRecipes, preset) ? preset as StringRecipe : undefined;
+}
+
+function pluckBuffer(context: BaseAudioContext, mode: StringRecipe, pitch: number, hz: number): AudioBuffer {
+  let bank = strings.get(context);
+  if (!bank) {
+    bank = new Map();
+    strings.set(context, bank);
+  }
+  const key = mode + ":" + pitch;
+  const cached = bank.get(key);
+  if (cached) return cached;
+  const spec = stringRecipes[mode];
+  const buffer = context.createBuffer(1, Math.ceil(spec.length * context.sampleRate), context.sampleRate);
+  const data = buffer.getChannelData(0);
+  const delay = Math.max(3, context.sampleRate / hz - spec.smooth);
+  const excitationLength = Math.ceil(delay) + 1;
+  const excitation = new Float32Array(excitationLength);
+  let seed = 387249 + pitch * 6197;
+  for (let index = 0; index < excitation.length; index++) {
+    seed = (Math.imul(1664525, seed) + 1013904223) | 0;
+    excitation[index] = seed / 2147483648;
+  }
+  const offset = Math.max(1, Math.round(delay * spec.pick));
+  for (let index = 0; index < excitation.length; index++) {
+    const shifted = (index + excitation.length - offset) % excitation.length;
+    data[index] = (excitation[index] * .58 - excitation[shifted] * .36)
+      + .23 * Math.sin(index / delay * Math.PI * 2);
+  }
+  for (let index = excitationLength; index < data.length; index++) {
+    const source = index - delay;
+    const left = Math.floor(source);
+    const blend = source - left;
+    const point = data[left] * (1 - blend) + data[left + 1] * blend;
+    const previous = data[left - 1] * (1 - blend) + data[left] * blend;
+    data[index] = (point + (previous - point) * spec.smooth) * spec.damping;
+  }
+  const tail = Math.ceil(context.sampleRate * .08);
+  for (let index = data.length - tail; index < data.length; index++) data[index] *= (data.length - index) / tail;
+  if (bank.size >= 80) {
+    const oldest = bank.keys().next().value;
+    if (oldest !== undefined) bank.delete(oldest);
+  }
+  bank.set(key, buffer);
+  return buffer;
+}
+
+function connectString(
+  context: BaseAudioContext, output: GainNode, mode: StringRecipe, pitch: number, hz: number,
+  time: number, velocity: number, signal: Signal,
+): Shape {
+  const spec = stringRecipes[mode];
+  const player = context.createBufferSource();
+  player.buffer = pluckBuffer(context, mode, pitch, hz);
+  const body = context.createBiquadFilter();
+  body.type = "peaking";
+  body.frequency.value = spec.body;
+  body.gain.value = 3.2;
+  body.Q.value = .67;
+  const pickup = context.createBiquadFilter();
+  pickup.type = "lowpass";
+  pickup.frequency.value = spec.cutoff * (.56 + .44 * velocity);
+  pickup.Q.value = .55;
+  player.connect(body).connect(pickup).connect(output);
+  player.start(time);
+  signal.sources.push(player);
+  signal.nodes.push(body, pickup);
+  signal.tuning.push({ parameter: player.detune, cents: 0 });
+  return { attack: .003, decay: .52, sustain: .9, release: spec.tail, level: spec.level };
 }
 
 type Drum = "kick" | "snare" | "clap" | "closed" | "open" | "tom" | "ride" | "rim";
@@ -170,11 +282,13 @@ const mappedDrums: Record<number, Drum> = {
 const keyboardDrums: Drum[] = ["kick", "rim", "snare", "clap", "closed", "open", "closed", "tom", "tom", "ride", "open", "rim"];
 const drumDecay: Record<Drum, number> = { kick: .18, snare: .16, clap: .20, closed: .069, open: .23, tom: .19, ride: .36, rim: .045 };
 
-function connectDrum(context: BaseAudioContext, output: GainNode, pitch: number, time: number, signal: Signal): Shape {
+function connectDrum(context: BaseAudioContext, output: GainNode, pitch: number, time: number, signal: Signal, preset?: string): Shape {
   const drum = mappedDrums[pitch] ?? keyboardDrums[pitch % 12];
+  const brush = preset === "jazz-brushes";
+  const punch = preset === "post-punk-drums";
   if (drum === "kick" || drum === "tom" || drum === "snare" || drum === "rim") {
-    const hz = drum === "kick" ? 56 : drum === "tom" ? 96 + (pitch % 6) * 12 : drum === "snare" ? 164 : 340;
-    const bodyGain = drum === "snare" || drum === "rim" ? .42 : 1;
+    const hz = drum === "kick" ? (brush ? 61 : punch ? 53 : 56) : drum === "tom" ? 96 + (pitch % 6) * 12 : drum === "snare" ? 164 : 340;
+    const bodyGain = drum === "snare" || drum === "rim" ? (brush ? .29 : .42) : 1;
     const body = addOscillator(context, output, time, [drum === "rim" ? "triangle" : "sine", 1, bodyGain], hz, signal);
     body.frequency.setValueAtTime(hz * (drum === "kick" ? 2.8 : 1.55), time);
     body.frequency.exponentialRampToValueAtTime(hz, time + .045);
@@ -184,7 +298,8 @@ function connectDrum(context: BaseAudioContext, output: GainNode, pitch: number,
     player.buffer = noise(context);
     const filter = context.createBiquadFilter();
     filter.type = drum === "snare" || drum === "clap" ? "bandpass" : "highpass";
-    filter.frequency.value = drum === "snare" ? 1430 : drum === "clap" ? 1900 : drum === "rim" ? 3000 : 6600;
+    filter.frequency.value = drum === "snare" ? (brush ? 1940 : punch ? 1700 : 1430) : drum === "clap" ? 1900 :
+      drum === "rim" ? 3000 : brush ? 5350 : 6600;
     filter.Q.value = .7;
     player.connect(filter).connect(output);
     player.start(time);
@@ -192,7 +307,11 @@ function connectDrum(context: BaseAudioContext, output: GainNode, pitch: number,
     signal.nodes.push(filter);
   }
   const level = drum === "kick" ? .53 : drum === "tom" ? .36 : drum === "snare" ? .37 : .29;
-  return { attack: .003, decay: drumDecay[drum], sustain: 0, release: .04, level };
+  return {
+    attack: brush && drum === "snare" ? .023 : .003,
+    decay: drumDecay[drum] * (brush ? 1.23 : punch ? .83 : 1), sustain: 0,
+    release: .04, level: level * (brush ? .72 : 1),
+  };
 }
 
 function setEnvelope(gain: AudioParam, amplitude: number, time: number, shape: Shape): void {
@@ -204,27 +323,52 @@ function setEnvelope(gain: AudioParam, amplitude: number, time: number, shape: S
 
 export function startVoice(
   context: BaseAudioContext, destination: AudioNode, instrument: Instrument, pitch: number,
-  velocity: number, time: number, samples: Samples,
+  velocity: number, time: number, samples: Samples, preset?: string,
 ): Voice {
-  const signal: Signal = { sources: [], nodes: [] };
+  const signal: Signal = { sources: [], nodes: [], tuning: [] };
   const envelope = context.createGain();
   envelope.connect(destination);
   signal.nodes.push(envelope);
   const strength = velocity / 127;
   const hz = 440 * 2 ** ((pitch - 69) / 12);
-  const sampled = instrument === "grand" ? connectSample(context, envelope, pitch, time, strength, samples, signal) : null;
-  const shape = sampled ?? (instrument === "drums" ? connectDrum(context, envelope, pitch, time, signal)
-    : connectSynth(context, envelope, instrument, hz, time, strength, signal));
+  const sampled = instrument === "grand"
+    ? connectSample(context, envelope, pitch, time, strength, samples, signal, preset) : null;
+  const plucked = stringMode(preset);
+  const shape = sampled ?? (plucked ? connectString(context, envelope, plucked, pitch, hz, time, strength, signal)
+    : instrument === "drums" ? connectDrum(context, envelope, pitch, time, signal, preset)
+      : connectSynth(context, envelope, instrument, hz, time, strength, signal, preset));
   const amplitude = shape.level * strength ** (sampled ? 1.45 : 1.22);
   setEnvelope(envelope.gain, amplitude, time, shape);
   let ended = false;
   let nextStop = Number.POSITIVE_INFINITY;
+  let vibrato: { rate: OscillatorNode; depth: GainNode } | undefined;
   const voice: Voice = {
     release(at) {
       if (instrument !== "drums") stop(at, shape.release);
     },
     cut(at) { stop(at, .018); },
   };
+  if (instrument !== "drums") {
+    voice.bend = (cents, at) => {
+      if (ended) return;
+      for (const pitch of signal.tuning) pitch.parameter.setTargetAtTime(pitch.cents + cents, at, .008);
+    };
+    voice.modulate = (cents, at) => {
+      if (ended) return;
+      if (!vibrato) {
+        if (cents <= 0) return;
+        const rate = context.createOscillator();
+        rate.frequency.value = 5.1;
+        const depth = context.createGain();
+        depth.gain.value = 0;
+        rate.connect(depth);
+        for (const pitch of signal.tuning) depth.connect(pitch.parameter);
+        rate.start(at);
+        vibrato = { rate, depth };
+      }
+      vibrato.depth.gain.setTargetAtTime(cents, at, .026);
+    };
+  }
   function stop(at: number, tail: number) {
     if (ended || at + tail >= nextStop) return;
     nextStop = at + tail;
@@ -252,6 +396,11 @@ export function startVoice(
     if (!active) {
       ended = true;
       for (const node of signal.nodes) node.disconnect();
+      if (vibrato) {
+        vibrato.rate.stop();
+        vibrato.rate.disconnect();
+        vibrato.depth.disconnect();
+      }
       voice.onEnd?.();
     }
   };

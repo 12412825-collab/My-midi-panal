@@ -1,131 +1,161 @@
-import Dexie, { type Table } from "dexie";
-import { MAX_BPM, MAX_TICK, MIN_BPM, instruments, type Instrument, type Note, type Project, type Track } from "./model";
+import Dexie, { type Table } from 'dexie';
+import { decodeProject, encodeProject, pathId, validateProject } from '../../scripts/project-codec.mjs';
+import type { Project } from './model';
 
-type Setting = { key: "activeProject"; value: string };
+export { decodeProject, encodeProject };
 
-class ProjectDatabase extends Dexie {
-  projects!: Table<Project, string>;
-  settings!: Table<Setting, Setting["key"]>;
+export type StudioExportKind = 'midi' | 'wav' | 'project' | 'stem' | 'ai';
+export type StudioExportResult = { file: string; path: string };
+export type ProjectOperation = 'save' | 'migration' | 'apply' | 'restore' | 'undo';
 
-  constructor() {
-    super("midi-sketch-studio");
-    this.version(1).stores({ projects: "&id,updatedAt", settings: "&key" });
+export interface ProjectSnapshot {
+  revision: number;
+  baseRevision: number;
+  project: Project;
+  operation: ProjectOperation;
+  createdAt: number;
+  restoredFrom?: number;
+}
+
+export interface ProjectRevision {
+  revision: number;
+  baseRevision: number;
+  operation: ProjectOperation;
+  createdAt: number;
+  restoredFrom?: number;
+  projectName: string;
+  trackCount: number;
+  noteCount: number;
+}
+
+export class StudioRequestError extends Error {
+  constructor(message: string, readonly status: number, readonly details?: Record<string, unknown>) {
+    super(message);
+    this.name = 'StudioRequestError';
   }
 }
 
-const database = new ProjectDatabase();
+const revisions = new Map<string, number>();
+const api = '/api/studio';
+
+function adoption(snapshot: ProjectSnapshot): Project {
+  revisions.set(snapshot.project.id, snapshot.revision);
+  return snapshot.project;
+}
+
+function endpoint(id: string): string {
+  return '/projects/' + encodeURIComponent(pathId(id));
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(api + path, { cache: 'no-store', ...init });
+  if (!response.headers.get('content-type')?.includes('application/json')) {
+    throw new StudioRequestError('本地磁盘服务不可用。请用工作室的启动脚本重新打开。', 503);
+  }
+  if (!response.ok) {
+    const body = await response.json() as { error?: string; details?: Record<string, unknown> };
+    throw new StudioRequestError(body.error ?? '本地工程请求失败', response.status, body.details);
+  }
+  return response.json() as Promise<T>;
+}
+
+function send<T>(path: string, value: unknown): Promise<T> {
+  return request<T>(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    body: JSON.stringify(value),
+  });
+}
 
 export async function saveProject(project: Project): Promise<void> {
-  await database.projects.put(project);
+  const snapshot = await send<ProjectSnapshot>(endpoint(project.id), { baseRevision: revisions.get(project.id) ?? 0, project });
+  adoption(snapshot);
 }
 
 export async function listProjects(): Promise<Project[]> {
-  return database.projects.orderBy("updatedAt").reverse().toArray();
+  const items = await request<ProjectSnapshot[]>('/projects');
+  // Listing is not a reload of an already open draft.
+  for (const snapshot of items) {
+    const { id } = snapshot.project;
+    if (!revisions.has(id)) revisions.set(id, snapshot.revision);
+  }
+  return items.map((item) => item.project);
+}
+
+export async function getProjectSnapshot(id: string): Promise<ProjectSnapshot | undefined> {
+  try {
+    return await request<ProjectSnapshot>(endpoint(id));
+  } catch (error) {
+    if (error instanceof StudioRequestError && error.status === 404) return undefined;
+    throw error;
+  }
+}
+
+export async function getProjectRevision(id: string): Promise<number | undefined> {
+  return (await getProjectSnapshot(id))?.revision;
 }
 
 export async function loadProject(id: string): Promise<Project | undefined> {
-  return database.projects.get(id);
+  const snapshot = await getProjectSnapshot(id);
+  return snapshot && adoption(snapshot);
 }
 
 export async function getActiveProject(): Promise<Project | undefined> {
-  const active = await database.settings.get("activeProject");
-  const project = active ? await loadProject(active.value) : undefined;
-  return project ?? database.projects.orderBy("updatedAt").reverse().first();
+  const snapshot = await request<ProjectSnapshot | null>('/active');
+  return snapshot ? adoption(snapshot) : undefined;
 }
 
 export async function setActiveProject(id: string): Promise<void> {
-  await database.settings.put({ key: "activeProject", value: id });
+  await send('/active', { id: pathId(id) });
 }
 
-export function encodeProject(project: Project): string {
-  return JSON.stringify(project, null, 2);
+export function getProjectHistory(id: string): Promise<ProjectRevision[]> {
+  return request<ProjectRevision[]>(endpoint(id) + '/history');
 }
 
-function field(value: unknown, path: string): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error(path + " 必须是对象");
-  return value as Record<string, unknown>;
+export async function restoreProjectRevision(id: string, revision: number): Promise<Project> {
+  const baseRevision = revisions.get(id);
+  if (!baseRevision) throw new Error('请先打开工程再恢复历史版本');
+  return adoption(await send<ProjectSnapshot>(endpoint(id) + '/restore', { baseRevision, revision }));
 }
 
-function name(value: unknown, path: string): string {
-  if (typeof value !== "string" || !value.trim()) throw new Error(path + " 缺少有效文字");
-  return value;
+export async function saveStudioExport(name: string, kind: StudioExportKind, data: string | Blob | Uint8Array): Promise<StudioExportResult> {
+  const fields = new URLSearchParams({ name, kind });
+  return request<StudioExportResult>('/exports?' + fields, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: data instanceof Uint8Array ? Uint8Array.from(data) : data,
+  });
 }
 
-function number(value: unknown, path: string, min: number, max: number, integer = false): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max || (integer && !Number.isInteger(value))) {
-    throw new Error(path + " 超出有效范围");
+class LegacyProjectDatabase extends Dexie {
+  projects!: Table<Project, string>;
+
+  constructor() {
+    super('midi-sketch-studio');
+    this.version(1).stores({ projects: '&id,updatedAt', settings: '&key' });
   }
-  return value;
 }
 
-function boolean(value: unknown, path: string): boolean {
-  if (typeof value !== "boolean") throw new Error(path + " 必须为真或假");
-  return value;
-}
-
-function unique(value: unknown, path: string, used: Set<string>): string {
-  const id = name(value, path);
-  if (used.has(id)) throw new Error(path + " 的标识重复");
-  used.add(id);
-  return id;
-}
-
-function readNote(value: unknown, path: string, ids: Set<string>): Note {
-  const data = field(value, path);
-  const start = number(data.start, path + " 起点", 0, MAX_TICK - 1, true);
-  return {
-    id: unique(data.id, path, ids), start,
-    pitch: number(data.pitch, path + " 音高", 0, 127, true),
-    duration: number(data.duration, path + " 时长", 1, MAX_TICK - start, true),
-    velocity: number(data.velocity, path + " 力度", 1, 127, true),
-  };
-}
-
-function readTrack(value: unknown, path: string, ids: Set<string>, noteIds: Set<string>): Track {
-  const data = field(value, path);
-  const instrument = data.instrument;
-  if (typeof instrument !== "string" || !(instruments as readonly string[]).includes(instrument)) throw new Error(path + " 的音色无法识别");
-  const color = data.color;
-  if (typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color)) throw new Error(path + " 的颜色无效");
-  if (!Array.isArray(data.notes)) throw new Error(path + " 缺少音符列表");
-  return {
-    id: unique(data.id, path, ids),
-    name: name(data.name, path),
-    instrument: instrument as Instrument, color,
-    notes: data.notes.map((note, index) => readNote(note, path + " 音符 " + (index + 1), noteIds)),
-    volume: number(data.volume, path + " 音量", 0, 1),
-    pan: number(data.pan, path + " 声像", -1, 1),
-    reverb: number(data.reverb, path + " 混响", 0, 1),
-    muted: boolean(data.muted, path + " 静音"),
-    solo: boolean(data.solo, path + " 独奏"),
-  };
-}
-
-export function decodeProject(text: string): Project {
-  let parsed: unknown;
+export async function listLegacyBrowserProjects(): Promise<Project[]> {
+  const legacy = new LegacyProjectDatabase();
   try {
-    parsed = JSON.parse(text);
-  } catch {
-    throw new Error("无法读取工程文件。请选用 MIDI Sketch Studio 导出的 JSON 工程。");
+    return await legacy.projects.orderBy('updatedAt').reverse().toArray();
+  } finally {
+    legacy.close();
   }
-  const data = field(parsed, "工程");
-  if (data.version !== 1) throw new Error("工程版本不受支持。当前可打开版本 1。");
-  if (!Array.isArray(data.tracks) || !data.tracks.length) throw new Error("工程须包含至少一条轨道");
-  const loop = field(data.loop, "循环设置");
-  const start = number(loop.start, "循环起点", 0, MAX_TICK - 1, true);
-  const trackIds = new Set<string>();
-  const noteIds = new Set<string>();
-  return {
-    version: 1,
-    id: name(data.id, "工程标识"),
-    name: name(data.name, "工程名称"),
-    updatedAt: number(data.updatedAt, "更新时间", 0, Number.MAX_SAFE_INTEGER, true),
-    bpm: number(data.bpm, "工程 BPM", MIN_BPM, MAX_BPM),
-    masterVolume: number(data.masterVolume, "主音量", 0, 1),
-    loop: {
-      enabled: boolean(loop.enabled, "循环开关"), start,
-      end: number(loop.end, "循环终点", start + 1, MAX_TICK, true),
-    },
-    tracks: data.tracks.map((track, index) => readTrack(track, "轨道 " + (index + 1), trackIds, noteIds)),
-  };
+}
+
+export async function importLegacyBrowserProject(id: string): Promise<Project> {
+  const legacy = new LegacyProjectDatabase();
+  let original: Project | undefined;
+  try {
+    original = await legacy.projects.get(id);
+  } finally {
+    legacy.close();
+  }
+  if (!original) throw new Error('旧版浏览器工程不存在');
+  const project = validateProject(original);
+  if (await getProjectSnapshot(project.id)) project.id = crypto.randomUUID();
+  return adoption(await send<ProjectSnapshot>(endpoint(project.id), { baseRevision: 0, project, migration: true }));
 }

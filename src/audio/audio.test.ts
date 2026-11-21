@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { BAR, PPQ, createProject, type Note } from "../project/model";
 import type { AudioEngine } from "./engine";
 import { PlaybackScheduler, compileSegment } from "./playback";
-import { encodeWav } from "./wav";
+import { encodeWav, inspectMix, planWav } from "./wav";
+import { effectiveEffects, instrumentPresets, presetById } from "../project/instrument-presets";
 
 function fixture() {
   const project = createProject();
@@ -89,7 +90,7 @@ describe("audio-clock scheduling", () => {
     expect(scheduler.countingIn).toBe(true);
     expect(scheduler.position).toBe(PPQ / 2);
     expect(engine.scheduleClick.mock.calls.map(call => call[0])).toEqual([true, false, false, false]);
-    expect(engine.scheduleNote).not.toHaveBeenCalled();
+    expect(engine.scheduleNote.mock.calls).toHaveLength(0);
     advance(2.10);
     expect(scheduler.countingIn).toBe(false);
     expect(scheduler.position).toBeGreaterThan(PPQ / 2);
@@ -117,4 +118,47 @@ it("encodes signed interleaved PCM and a standard stereo WAV header", () => {
   expect(view.getUint32(40, true)).toBe(12);
   const samples = Array.from({ length: 6 }, (_, index) => view.getInt16(44 + index * 2, true));
   expect(samples).toEqual([0, 16384, 32767, -16384, -32768, 0]);
+});
+
+it("gives all stereo and stem renders a common sample count and applies appropriate mixer state", () => {
+  const project = fixture();
+  const [first, second] = project.tracks;
+  first.effects = { delay: .8 };
+  first.notes[0].start = BAR * 3;
+  first.muted = true;
+  second.solo = true;
+  const mix = planWav(project, {});
+  const firstStem = planWav(project, { trackIds: [first.id] });
+  const secondStem = planWav(project, { trackIds: [second.id] });
+  expect(firstStem.length).toBe(mix.length);
+  expect(secondStem.length).toBe(mix.length);
+  expect(firstStem.end).toBe(BAR * 4);
+  expect(firstStem.masterLimit).toBe(false);
+  expect(mix.masterLimit).toBe(true);
+  expect(mix.selection.tracks.map(track => track.id)).toEqual([second.id]);
+  expect(firstStem.selection.tracks[0]?.muted).toBe(false);
+  expect(planWav(project, { trackIds: [first.id], preserveMixerState: true }).selection.tracks).toEqual([]);
+});
+
+it("reports the exact sample peak and RMS of a stereo buffer", () => {
+  const data = [Float32Array.from([0, .5]), Float32Array.from([-.5, 0])];
+  const stats = inspectMix({ length: 2, sampleRate: 2, numberOfChannels: 2, getChannelData: channel => data[channel] });
+  expect(stats.durationSeconds).toBe(1);
+  expect(stats.peak).toBe(.5);
+  expect(stats.rms).toBeCloseTo(Math.sqrt(.125));
+  expect(stats.peakDbfs).toBeCloseTo(-6.0206);
+  expect(stats.rmsDbfs).toBeCloseTo(-9.0309);
+});
+
+it("keeps distinct guitar and jazz preset effects while honoring finite per-track overrides", () => {
+  expect(new Set(instrumentPresets.map(preset => preset.id)).size).toBe(instrumentPresets.length);
+  expect(presetById("upright-bass")?.instrument).toBe("bass");
+  expect(presetById("jazz-brushes")?.instrument).toBe("drums");
+  const clean = effectiveEffects({ instrument: "lead", preset: "chorus-guitar" });
+  const fuzz = effectiveEffects({ instrument: "lead", preset: "fuzz-guitar" });
+  expect(clean.chorus).toBeGreaterThan(fuzz.chorus);
+  expect(fuzz.drive).toBeGreaterThan(clean.drive);
+  expect(effectiveEffects({ instrument: "lead", preset: "fuzz-guitar", effects: { drive: 0, delay: 5, tone: Number.NaN } }))
+    .toEqual({ ...fuzz, drive: 0, delay: 1 });
+  expect(effectiveEffects({ instrument: "grand", preset: "fuzz-guitar" }).drive).toBe(0);
 });

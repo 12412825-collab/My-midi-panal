@@ -1,21 +1,25 @@
 {
   "name": "midi-sketch-studio",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "engines": { "node": ">=22.12.0" },
   "scripts": {
-    "dev": "vite",
+    "dev": "node scripts/dev.mjs",
     "start": "node scripts/serve.mjs --open",
     "serve": "node scripts/serve.mjs",
+    "assets:install": "node scripts/install-assets.mjs",
+    "control": "node scripts/studio-control.mjs",
     "check": "tsc --noEmit",
-    "build": "npm run check && vite build",
+    "build": "npm run check && vite build && node scripts/build-director.mjs",
     "test": "vitest run",
+    "test:storage": "node --test tests/studio-storage.test.mjs",
     "test:e2e": "playwright test"
   },
   "dependencies": {
     "@tonejs/midi": "^2.0.28",
     "dexie": "^4.2.0",
+    "fflate": "0.8.2",
     "midi-file": "1.2.4",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",

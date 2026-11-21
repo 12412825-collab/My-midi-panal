@@ -1,3 +1,3 @@
 export { AudioEngine, type AudioInput } from "./engine";
 export { PlaybackScheduler, type StartOptions } from "./playback";
-export { exportWav, WAV_MAX_SECONDS } from "./wav";
+export { exportWav, renderWav, measureMix, WAV_MAX_SECONDS, type MixMeasurement, type WavOptions, type WavRender } from "./wav";

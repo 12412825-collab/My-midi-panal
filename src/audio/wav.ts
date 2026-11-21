@@ -1,4 +1,5 @@
 import { projectEnd, tickToSeconds, type Project } from "../project/model";
+import { effectiveEffects } from "../project/instrument-presets";
 import { AudioGraph } from "./mix";
 import { compileSegment } from "./playback";
 import { loadPiano } from "./voices";
@@ -6,6 +7,25 @@ import { loadPiano } from "./voices";
 export const WAV_MAX_SECONDS = 480;
 const sampleRate = 44100;
 const channels = 2;
+
+export interface WavOptions {
+  /** Stems retain the full project's duration, pan and track effects. */
+  trackIds?: readonly string[];
+  /** When true, the full project's mute/solo choices also apply to stems. */
+  preserveMixerState?: boolean;
+}
+
+export interface MixMeasurement {
+  durationSeconds: number;
+  peak: number;
+  rms: number;
+  peakDbfs: number | null;
+  rmsDbfs: number | null;
+}
+
+export interface WavRender extends MixMeasurement {
+  bytes: Uint8Array<ArrayBuffer>;
+}
 
 export function encodeWav(buffer: Pick<AudioBuffer, "sampleRate" | "length" | "numberOfChannels" | "getChannelData">): Uint8Array<ArrayBuffer> {
   const frameBytes = buffer.numberOfChannels * 2;
@@ -36,20 +56,64 @@ export function encodeWav(buffer: Pick<AudioBuffer, "sampleRate" | "length" | "n
   return bytes;
 }
 
-export async function exportWav(project: Project): Promise<Uint8Array<ArrayBuffer>> {
+export function inspectMix(buffer: Pick<AudioBuffer, "length" | "sampleRate" | "numberOfChannels" | "getChannelData">): MixMeasurement {
+  let peak = 0;
+  let energy = 0;
+  for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+    for (const sample of buffer.getChannelData(channel)) {
+      peak = Math.max(peak, Math.abs(sample));
+      energy += sample * sample;
+    }
+  }
+  const rms = Math.sqrt(energy / Math.max(1, buffer.length * buffer.numberOfChannels));
+  return {
+    durationSeconds: buffer.length / buffer.sampleRate,
+    peak, rms,
+    peakDbfs: peak ? 20 * Math.log10(peak) : null,
+    rmsDbfs: rms ? 20 * Math.log10(rms) : null,
+  };
+}
+
+export function planWav(project: Project, options: WavOptions) {
   const end = projectEnd(project);
   const scale = tickToSeconds(1, project.bpm);
-  const duration = end * scale + 1.65;
+  const echoEnabled = project.tracks.some(track => track.notes.length && effectiveEffects(track).delay > 0);
+  const tail = echoEnabled ? Math.min(6, 1.45 + 135 / project.bpm) : 1.65;
+  const duration = end * scale + tail;
   if (duration > WAV_MAX_SECONDS) throw new Error("一次最多离线渲染约 8 分钟，含尾音。请缩短工程再导出 WAV。");
-  const context = new OfflineAudioContext(channels, Math.ceil(duration * sampleRate), sampleRate);
-  const graph = new AudioGraph(context, false);
-  graph.sync(project);
-  const needsPiano = project.tracks.some(track => track.instrument === "grand" && track.notes.length);
+  const stemIds = options.trackIds && new Set(options.trackIds);
+  const preserve = !stemIds || options.preserveMixerState;
+  const anySolo = preserve && project.tracks.some(track => track.solo);
+  const tracks = project.tracks
+    .filter(track => (!stemIds || stemIds.has(track.id)) && (!preserve || (!track.muted && (!anySolo || track.solo))))
+    .map(track => ({ ...track, muted: false, solo: false }));
+  return { selection: { ...project, tracks }, length: Math.ceil(duration * sampleRate), end, scale, masterLimit: !stemIds };
+}
+
+async function renderBuffer(project: Project, options: WavOptions): Promise<AudioBuffer> {
+  const { selection, length, end, scale, masterLimit } = planWav(project, options);
+  const context = new OfflineAudioContext(channels, length, sampleRate);
+  const graph = new AudioGraph(context, false, masterLimit);
+  graph.sync(selection);
+  const needsPiano = selection.tracks.some(track => track.instrument === "grand" && track.notes.length);
   const samples = needsPiano ? await loadPiano(context) : new Map<number, AudioBuffer>();
-  for (const event of compileSegment(project, 0, end, false)) {
+  for (const event of compileSegment(selection, 0, end, false)) {
     if (event.kind !== "note") continue;
     graph.play(event.trackId, event.pitch, event.velocity, event.tick * scale, samples)
       ?.release((event.tick + event.duration) * scale);
   }
-  return encodeWav(await context.startRendering());
+  return context.startRendering();
+}
+
+export async function renderWav(project: Project, options: WavOptions = {}): Promise<WavRender> {
+  const buffer = await renderBuffer(project, options);
+  return { ...inspectMix(buffer), bytes: encodeWav(buffer) };
+}
+
+export async function measureMix(project: Project, options: WavOptions = {}): Promise<MixMeasurement> {
+  return inspectMix(await renderBuffer(project, options));
+}
+
+export async function exportWav(project: Project, options: WavOptions = {}): Promise<Uint8Array<ArrayBuffer>> {
+  return encodeWav(await renderBuffer(project, options));
 }

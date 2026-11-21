@@ -1,3 +1,6 @@
+import type { DirectorState } from '../director/types';
+import type { TrackEffects } from './instrument-presets';
+
 export const PPQ = 480;
 export const BAR = PPQ * 4;
 export const MIN_BPM = 20;
@@ -27,6 +30,10 @@ export interface Track {
   reverb: number;
   muted: boolean;
   solo: boolean;
+  locked?: boolean;
+  role?: string;
+  preset?: string;
+  effects?: TrackEffects;
 }
 
 export interface Project {
@@ -38,6 +45,7 @@ export interface Project {
   masterVolume: number;
   loop: { enabled: boolean; start: number; end: number };
   tracks: Track[];
+  director?: DirectorState;
 }
 
 const colors = ["#A7DB9A", "#A69CE7", "#E5AA7B", "#7ECDD0", "#DA9CB4", "#CBD489"];

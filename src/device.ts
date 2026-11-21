@@ -2,6 +2,10 @@ import { parseMidi, type InputEvent } from './project/recording';
 
 export interface DeviceInfo { id: string; name: string }
 
+export type MidiControl =
+  | { type: 'cc'; channel: number; number: number; value: number }
+  | { type: 'bend'; channel: number; value: number };
+
 export interface DeviceState {
   devices: DeviceInfo[];
   deviceId: string;
@@ -23,6 +27,7 @@ export class MidiDeviceManager {
   private disposed = false;
   private generation = 0;
   private info = initialState;
+  control?: (event: MidiControl) => void;
 
   constructor(
     private onState: (state: DeviceState) => void,
@@ -102,7 +107,7 @@ export class MidiDeviceManager {
 
   private ports(): MIDIInput[] {
     const ports = Array.from(this.access?.inputs.values() ?? []).filter(port => port.state === 'connected');
-    const priority = (name: string) => /^SMK\s*25$/i.test(name) ? 0 : /smk\s*25|m[- ]?vave/i.test(name) ? 1 : 2;
+    const priority = (name: string) => /^SMK[\s-]*25(?:\s*V2)?$/i.test(name) ? 0 : /smk[\s-]*25|m[- ]?vave/i.test(name) ? 1 : 2;
     return ports.sort((a, b) => priority(portName(a)) - priority(portName(b)) || portName(a).localeCompare(portName(b)));
   }
 
@@ -133,7 +138,7 @@ export class MidiDeviceManager {
     if (!port) {
       const previous = this.release();
       if (previous) this.onLost('disconnect');
-      this.publish('waiting', preferred ? '等待 ' + preferred.name + ' 重连' : '未发现 MIDI 输入');
+      this.publish('waiting', preferred ? '等待 ' + preferred.name + ' 重连' : '未发现 MIDI 输入。蓝牙已配对时，也可试 USB 直连。');
       return;
     }
     if (port === this.active) {
@@ -187,6 +192,13 @@ export class MidiDeviceManager {
 
   private onMessage = (message: MIDIMessageEvent): void => {
     if (message.currentTarget !== this.active || !message.data) return;
+    const [status, number, value] = message.data;
+    const kind = status & 0xf0;
+    const channel = status & 15;
+    if (message.data.length === 3 && number <= 127 && value <= 127) {
+      if (kind === 0xb0) this.control?.({ type: 'cc', channel, number, value });
+      if (kind === 0xe0) this.control?.({ type: 'bend', channel, value: (value << 7) | number });
+    }
     const event = parseMidi(message.data);
     if (event) this.onEvent(event, message.timeStamp);
   };

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { AudioEngine, PlaybackScheduler, exportWav } from './audio';
-import { MidiDeviceManager, type DeviceState } from './device';
+import { AudioEngine, PlaybackScheduler, measureMix, renderWav } from './audio';
+import { MidiDeviceManager, type DeviceState, type MidiControl } from './device';
+import { createDirectorDemo } from './director';
 import {
   MAX_BPM, MAX_TICK, MIN_BPM, PPQ, addAccompaniment, createDemo, createProject, createTrack, projectEnd,
   type Note, type Project, type Track,
@@ -8,11 +9,16 @@ import {
 import { RecordingEngine, type InputEvent } from './project/recording';
 import { exportMidi, importMidi, midiExportWarnings } from './project/midi';
 import { soundPresets } from './project/presets';
-import { decodeProject, encodeProject, getActiveProject, listProjects, saveProject, setActiveProject } from './project/storage';
+import { effectiveEffects, presetById, type TrackEffects } from './project/instrument-presets';
+import { exportAiPackage, safeExportName, saveStems } from './project/handoff';
+import { decodeProject, encodeProject, getActiveProject, importLegacyBrowserProject, listLegacyBrowserProjects,
+  listProjects, loadProject, saveProject, saveStudioExport, setActiveProject } from './project/storage';
 import { StudioView } from './ui/StudioView';
 
 type Mode = 'idle' | 'playing' | 'paused' | 'recording';
-type Format = 'midi' | 'wav' | 'project';
+type Format = 'midi' | 'wav' | 'project' | 'stem' | 'ai';
+type DirectorDemo = 'dreamy_post_punk_v1' | 'jazz_trio';
+export type LearnTarget = keyof TrackEffects | 'space' | 'track-volume' | 'master-volume' | 'pad-kick' | 'pad-snare' | 'pad-hat';
 type Style = 'chill' | 'funk' | 'pop';
 type ProjectPatch = Partial<Pick<Project, 'name' | 'bpm' | 'masterVolume' | 'loop'>>;
 type TrackPatch = Partial<Omit<Track, 'id' | 'notes'>>;
@@ -23,16 +29,12 @@ const pitchName = (pitch: number) => pitches[pitch % 12] + (Math.floor(pitch / 1
 const bounds = (n: number, min: number, max: number) => Math.min(max, Math.max(min, n));
 const pendingDevice: DeviceState = { devices: [], deviceId: '', status: '等待连接', state: 'idle' };
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+const dbText = (value: number | null) => value === null ? '静音' : value.toFixed(1) + ' dBFS';
 
-function download(data: BlobPart, type: string, name: string): void {
-  const url = URL.createObjectURL(new Blob([data], { type }));
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = name;
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 15_000);
+const padPitch = { 'pad-kick': 36, 'pad-snare': 38, 'pad-hat': 42 } as const;
+const bindingsKey = 'midi-sketch-studio.mappings.v2';
+function readBindings(): Record<string, LearnTarget> {
+  try { return JSON.parse(localStorage.getItem(bindingsKey) || '{}'); } catch { return {}; }
 }
 
 function createRuntime() {
@@ -63,8 +65,15 @@ export function App() {
   const [recordingNotes, setRecordingNotes] = useState<Note[]>([]);
   const take = useRef<{ engine: RecordingEngine; track: string } | null>(null);
   const [message, setMessage] = useState('');
+  const [saveState, setSaveState] = useState('打开本地工程');
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const [learning, setLearning] = useState<LearnTarget | null>(null);
+  const learnRef = useRef<LearnTarget | null>(null);
+  const [bindings, setBindings] = useState(readBindings);
+  const mappings = useRef(bindings);
+  const [legacy, setLegacy] = useState<Project[] | null>(null);
+  const mixBefore = useRef<{ id: string; masterVolume: number; tracks: Project['tracks'] } | null>(null);
   const writes = useRef<Promise<unknown>>(Promise.resolve());
   const past = useRef<Project[]>([]);
   const future = useRef<Project[]>([]);
@@ -73,6 +82,7 @@ export function App() {
   const starting = useRef(false);
   const handlers = useRef({
     input: (_event: InputEvent, _time: number) => {},
+    control: (_event: MidiControl) => {},
     lost: (_reason: 'disconnect' | 'switch') => {},
   });
 
@@ -95,11 +105,16 @@ export function App() {
   }
 
   function queueSave(value: Project, activate = false): void {
+    setSaveState('保存到项目磁盘…');
     setProjects(list => [value, ...list.filter(item => item.id !== value.id)].sort((a, b) => b.updatedAt - a.updatedAt));
     writes.current = writes.current.catch(() => {}).then(async () => {
       await saveProject(value);
       if (activate) await setActiveProject(value.id);
-    }).catch(error => setMessage('自动保存失败。可先备份工程。' + errorText(error)));
+      setSaveState('已保存到工作盘');
+    }).catch(error => {
+      setSaveState('保存失败');
+      setMessage('自动保存失败。磁盘上的旧版本已保留。' + errorText(error));
+    });
   }
 
   function installProject(value: Project, save = true, activate = false): void {
@@ -171,7 +186,49 @@ export function App() {
     if (monitor) runtime.audio.input(target, event);
   }
 
-  handlers.current.input = (event, time) => receive(event, 'hardware', time);
+  function armLearn(target: LearnTarget | null): void {
+    learnRef.current = target;
+    setLearning(target);
+  }
+
+  function bindControl(key: string, target: LearnTarget): void {
+    const next = Object.fromEntries(Object.entries(mappings.current).filter(([, value]) => value !== target));
+    next[key] = target;
+    mappings.current = next;
+    setBindings(next);
+    try { localStorage.setItem(bindingsKey, JSON.stringify(next)); } catch { /* Keep mappings for the session. */ }
+    armLearn(null);
+    setMessage('已将收到的 MIDI 控件绑定到 ' + target);
+  }
+
+  handlers.current.input = (event, time) => {
+    if (event.kind !== 'sustain') {
+      const key = 'Note ' + (event.channel + 1) + '/' + event.pitch;
+      if (event.kind === 'on' && learnRef.current?.startsWith('pad-')) bindControl(key, learnRef.current);
+      const binding = mappings.current[key];
+      if (binding && binding in padPitch) event = { ...event, pitch: padPitch[binding as keyof typeof padPitch] };
+    }
+    receive(event, 'hardware', time);
+  };
+  handlers.current.control = event => {
+    if (event.type === 'bend') {
+      runtime.audio.pitchBend(event.channel, event.value);
+      return;
+    }
+    if (event.number === 64) return;
+    if (event.number === 1) runtime.audio.modulate(event.channel, event.value);
+    const key = 'CC ' + (event.channel + 1) + '/' + event.number;
+    if (learnRef.current && !learnRef.current.startsWith('pad-')) bindControl(key, learnRef.current);
+    const binding = mappings.current[key];
+    const value = event.value / 127;
+    const track = current.current.tracks.find(item => item.id === activeTrack.current);
+    if (!binding || !track) return;
+    if (binding === 'master-volume') setProject({ masterVolume: value });
+    else if (binding === 'track-volume') changeTrack(track.id, { volume: value });
+    else if (binding === 'space') changeTrack(track.id, { reverb: value * .68, effects: { ...track.effects, delay: value * .52 } });
+    else if (!binding.startsWith('pad-')) changeTrack(track.id, { effects: { ...track.effects, [binding]: value } });
+    setMidiSignal(key + ' · ' + event.value);
+  };
   handlers.current.lost = reason => {
     if (operating.current === 'recording') pause();
     releaseLive();
@@ -183,6 +240,7 @@ export function App() {
     let alive = true;
     const deviceManager = new MidiDeviceManager(setDevice, (event, time) => handlers.current.input(event, time),
       reason => handlers.current.lost(reason));
+    deviceManager.control = event => handlers.current.control(event);
     manager.current = deviceManager;
     void (async () => {
       try {
@@ -194,15 +252,24 @@ export function App() {
           installProject(opened, false);
           activeTrack.current = opened.tracks[0].id;
           setTrack(activeTrack.current);
+          setSaveState('已从工作盘打开');
         } else {
           installProject(current.current, true, true);
         }
       } catch (error) {
-        if (alive) setMessage('无法读取本地工程。你仍可编辑并备份。' + errorText(error));
+        if (alive) {
+          setSaveState('磁盘服务不可用');
+          setMessage('无法读取工作盘工程。当前内存修改可暂留在页面。' + errorText(error));
+        }
       } finally {
         if (alive) setLoading(false);
       }
     })();
+    if (typeof navigator.requestMIDIAccess === 'function' && navigator.permissions) {
+      void navigator.permissions.query({ name: 'midi' as PermissionName }).then(permission => {
+        if (alive && permission.state === 'granted') deviceManager.connect();
+      }).catch(() => {});
+    }
     return () => {
       alive = false;
       deviceManager.dispose();
@@ -273,6 +340,7 @@ export function App() {
     starting.current = false;
     finishTake(runtime.scheduler.position);
     runtime.scheduler.stop();
+    runtime.audio.sync(current.current);
     setMode('idle');
     setCountingIn(false);
     moveCursor(0);
@@ -285,6 +353,7 @@ export function App() {
     const tick = starting.current ? cursor.current : runtime.scheduler.pause();
     starting.current = false;
     finishTake(tick);
+    runtime.audio.sync(current.current);
     setMode('paused');
     setCountingIn(false);
     moveCursor(tick);
@@ -299,6 +368,10 @@ export function App() {
       if (record) return;
     }
     if (operating.current === 'playing') pause();
+    if (record && current.current.tracks.find(track => track.id === activeTrack.current)?.locked) {
+      setMessage('当前轨道已锁定。解锁或选择其他轨道后即可录制。');
+      return;
+    }
     const value = current.current;
     const position = !record && cursor.current >= projectEnd(value) ? 0 : cursor.current;
     const token = ++runningId.current;
@@ -357,6 +430,11 @@ export function App() {
   }
 
   function changeTrack(id: string, patch: TrackPatch): void {
+    const target = current.current.tracks.find(item => item.id === id);
+    if (target?.locked && (Object.keys(patch).length !== 1 || patch.locked !== false)) {
+      setMessage('轨道已锁定。解锁后可修改音色、混音或音符。');
+      return;
+    }
     if (patch.instrument) {
       if (operating.current === 'recording') pause();
       releaseLive();
@@ -371,6 +449,7 @@ export function App() {
 
   function replaceNotes(id: string, notes: Note[]): void {
     if (operating.current === 'recording') return;
+    if (current.current.tracks.find(track => track.id === id)?.locked) return;
     if (operating.current === 'playing') pause();
     const value = current.current;
     edit({ ...value, tracks: value.tracks.map(track => track.id === id ? { ...track, notes } : track) });
@@ -421,8 +500,14 @@ export function App() {
   }
 
   function openProject(id: string): void {
-    const found = projects.find(item => item.id === id);
-    if (found) activate(found, '已打开 ' + found.name);
+    void (async () => {
+      try {
+        await writes.current;
+        const found = await loadProject(id);
+        if (!found) throw new Error('找不到该工程。');
+        activate(found, '已打开 ' + found.name);
+      } catch (error) { setMessage('打开失败。' + errorText(error)); }
+    })();
   }
 
   async function importFile(file: File): Promise<void> {
@@ -445,25 +530,143 @@ export function App() {
   async function exportFile(format: Format): Promise<void> {
     if (exporting) return;
     const snapshot = current.current;
-    const name = snapshot.name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim() || 'MIDI Sketch';
+    const name = safeExportName(snapshot.name);
+    setExporting(true);
     try {
       if (format === 'wav') {
-        setExporting(true);
         setMessage('正在离线渲染 WAV…');
-        download(await exportWav(snapshot), 'audio/wav', name + '.wav');
-        setMessage('已导出 WAV');
+        const rendered = await renderWav(snapshot);
+        const saved = await saveStudioExport(name + '.wav', 'wav', rendered.bytes);
+        setMessage('已导出 WAV · ' + saved.path + '\n峰值 ' + dbText(rendered.peakDbfs));
       } else if (format === 'midi') {
-        download(exportMidi(snapshot), 'audio/midi', name + '.mid');
-        setMessage(['已导出 MIDI', ...midiExportWarnings(snapshot)].join('\n'));
+        const saved = await saveStudioExport(name + '.mid', 'midi', exportMidi(snapshot));
+        setMessage(['已导出 MIDI · ' + saved.path, ...midiExportWarnings(snapshot)].join('\n'));
+      } else if (format === 'project') {
+        const saved = await saveStudioExport(name + '.msketch', 'project', encodeProject(snapshot));
+        setMessage('已备份工程 · ' + saved.path);
+      } else if (format === 'stem') {
+        const files = await saveStems(snapshot, setMessage);
+        setMessage('已导出 ' + files.length + ' 个分轨 · ' + files[0]?.path);
       } else {
-        download(encodeProject(snapshot), 'application/json', name + '.msketch');
-        setMessage('已下载可恢复的工程备份');
+        const saved = await exportAiPackage(snapshot, setMessage);
+        setMessage('已保存 AI 创作包 · ' + saved.path);
       }
     } catch (error) {
       setMessage('导出失败。' + errorText(error));
     } finally {
       setExporting(false);
     }
+  }
+
+  function applyDirector(value: Project): void {
+    if (value.id !== current.current.id) return;
+    if (operating.current === 'recording') {
+      setMessage('结束录制后请重新预览并应用编曲。');
+      return;
+    }
+    stop();
+    edit(value);
+    setMessage('已应用编曲。撤销可恢复整次修改。');
+  }
+
+  function listenCandidate(value: Project): void {
+    if (operating.current === 'recording') return;
+    stop();
+    const token = ++runningId.current;
+    starting.current = true;
+    void (async () => {
+      if (!await unlock() || token !== runningId.current) {
+        if (token === runningId.current) starting.current = false;
+        return;
+      }
+      setMode('playing');
+      await runtime.scheduler.start(value, { position: 0, metronome: false, countIn: false, record: false, onEnd: () => {
+        if (token !== runningId.current) return;
+        setMode('idle');
+        runtime.audio.sync(current.current);
+      } });
+      if (token === runningId.current) starting.current = false;
+    })().catch(problem => {
+      if (token !== runningId.current) return;
+      stop();
+      setMessage('试听失败。' + errorText(problem));
+    });
+  }
+
+  async function refreshFromDisk(): Promise<void> {
+    if (operating.current === 'recording') {
+      setMessage('结束录制后即可刷新磁盘版本。');
+      return;
+    }
+    try {
+      await writes.current;
+      const value = await loadProject(current.current.id);
+      if (!value) throw new Error('工作盘未找到该工程。');
+      stop();
+      past.current = [];
+      future.current = [];
+      installProject(value, false);
+      if (!value.tracks.some(track => track.id === activeTrack.current)) selectTrack(value.tracks[0].id);
+      setProjects(await listProjects());
+      setSaveState('已从工作盘打开');
+      setMessage('已读入磁盘最新版本。');
+    } catch (problem) { setMessage('刷新失败。' + errorText(problem)); }
+  }
+
+  async function scanLegacy(): Promise<void> {
+    try { setLegacy(await listLegacyBrowserProjects()); }
+    catch (problem) { setMessage('读取旧版浏览器工程失败。' + errorText(problem)); }
+  }
+
+  async function migrateLegacy(id: string): Promise<void> {
+    try {
+      const value = await importLegacyBrowserProject(id);
+      activate(value, '已复制到工作盘。旧浏览器工程仍可使用。', true);
+    } catch (problem) { setMessage('复制失败。' + errorText(problem)); }
+  }
+
+  async function autoMix(action: 'measure' | 'recommend' | 'compare'): Promise<void> {
+    const snapshot = current.current;
+    if (action === 'compare') {
+      const previous = mixBefore.current;
+      if (!previous || previous.id !== snapshot.id) return;
+      mixBefore.current = { id: snapshot.id, masterVolume: snapshot.masterVolume, tracks: snapshot.tracks };
+      const tracks = snapshot.tracks.map(track => {
+        if (track.locked) return track;
+        const original = previous.tracks.find(item => item.id === track.id);
+        return original ? { ...track, volume: original.volume, pan: original.pan, reverb: original.reverb, effects: original.effects } : track;
+      });
+      edit({ ...snapshot, masterVolume: previous.masterVolume, tracks });
+      setMessage('已切换到另一份混音。音符保持不变。');
+      return;
+    }
+    if (exporting) return;
+    setExporting(true);
+    try {
+      setMessage('正在测量实际音频…');
+      const stats = await measureMix(snapshot);
+      if (action === 'measure') {
+        const selected = snapshot.tracks.find(track => track.id === activeTrack.current);
+        const stem = selected ? await measureMix(snapshot, { trackIds: [selected.id] }) : null;
+        setMessage('主输出峰值 ' + dbText(stats.peakDbfs) + ' · RMS ' + dbText(stats.rmsDbfs)
+          + (stem && selected ? '\n' + selected.name + ' 峰值 ' + dbText(stem.peakDbfs) + ' · RMS ' + dbText(stem.rmsDbfs) : ''));
+        return;
+      }
+      if (current.current !== snapshot) {
+        setMessage('测量期间工程有改动，请重新测量。');
+        return;
+      }
+      mixBefore.current = { id: snapshot.id, masterVolume: snapshot.masterVolume, tracks: snapshot.tracks };
+      const factor = stats.peakDbfs !== null ? Math.min(1.15, Math.pow(10, (-3 - stats.peakDbfs) / 20)) : 1;
+      const tracks = snapshot.tracks.map(track => {
+        if (track.locked || !track.notes.length) return track;
+        const target = snapshot.director?.spec.parts.find(item => item.role === track.role);
+        return target ? { ...track, volume: Math.min(1, Math.pow(10, target.mix.gainDb / 20)), pan: target.mix.pan, reverb: target.mix.reverb } : track;
+      });
+      edit({ ...snapshot, tracks, masterVolume: bounds(snapshot.masterVolume * factor, 0, 1) });
+      setMessage('已应用建议混音。可用 A/B 切回试听，再测量新混音。');
+    } catch (problem) { setMessage('测量失败。' + errorText(problem)); }
+    finally { setExporting(false); }
   }
 
   function accompany(style: Style): void {
@@ -557,6 +760,10 @@ export function App() {
       recordingNotes={recordingNotes}
       message={message}
       exporting={exporting}
+      saveState={saveState}
+      legacy={legacy}
+      learning={learning}
+      bindings={bindings}
       canUndo={past.current.length > 0 && mode !== 'recording'}
       canRedo={future.current.length > 0 && mode !== 'recording'}
       peak={track => runtime.audio.peak(track)}
@@ -575,6 +782,24 @@ export function App() {
         demo: style => activate(createDemo(style), '已打开示例工程。点击播放试听。', true),
         importFile: file => void importFile(file),
         exportFile: format => void exportFile(format),
+        applyDirector,
+        auditionProject: listenCandidate,
+        directorDemo: (id: DirectorDemo) => activate(createDirectorDemo(id), '已打开可编辑的原创示例。', true),
+        selectPreset: (id, preset) => {
+          const entry = presetById(preset);
+          if (entry) changeTrack(id, { instrument: entry.instrument, preset: entry.id, effects: undefined });
+        },
+        setMacro: (id, key, value) => {
+          const track = current.current.tracks.find(item => item.id === id);
+          if (!track) return;
+          if (key === 'space') changeTrack(id, { reverb: value * .68, effects: { ...effectiveEffects(track), delay: value * .52 } });
+          else changeTrack(id, { effects: { ...track.effects, [key]: value } });
+        },
+        learn: armLearn,
+        refreshDisk: () => void refreshFromDisk(),
+        scanLegacy: () => void scanLegacy(),
+        migrateLegacy: id => void migrateLegacy(id),
+        autoMix: action => void autoMix(action),
       }}
     />;
 }

@@ -2,8 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties, FormEvent, ReactNode } from 'react';
 import { BAR, MAX_BPM, MAX_TICK, MIN_BPM, PPQ, projectEnd } from '../project/model';
 import type { Instrument, Note, Project, Track } from '../project/model';
+import { effectiveEffects, instrumentPresets, presetById, type TrackEffects } from '../project/instrument-presets';
+import type { LearnTarget } from '../App';
 import { PianoRoll, measureMarkers, noteName, pressKey } from './PianoRoll';
+import { DirectorPanel } from './DirectorPanel';
 import './studio.css';
+import './studio-v2.css';
 
 export interface StudioViewProps {
   project: Project;
@@ -22,6 +26,10 @@ export interface StudioViewProps {
   recordingNotes: Note[];
   message: string;
   exporting: boolean;
+  saveState: string;
+  legacy: Project[] | null;
+  learning: LearnTarget | null;
+  bindings: Record<string, LearnTarget>;
   canUndo: boolean;
   canRedo: boolean;
   peak: (trackId?: string) => number;
@@ -49,8 +57,18 @@ export interface StudioViewProps {
     accompany: (style: 'chill' | 'funk' | 'pop') => void;
     applyPreset: (style: 'chill' | 'funk' | 'pop') => void;
     importFile: (file: File) => void;
-    exportFile: (format: 'midi' | 'wav' | 'project') => void;
+    exportFile: (format: 'midi' | 'wav' | 'project' | 'stem' | 'ai') => void;
     testSound: () => void;
+    applyDirector: (project: Project) => void;
+    auditionProject: (project: Project) => void;
+    directorDemo: (id: 'dreamy_post_punk_v1' | 'jazz_trio') => void;
+    selectPreset: (id: string, preset: string) => void;
+    setMacro: (id: string, key: keyof TrackEffects | 'space', value: number) => void;
+    learn: (target: LearnTarget | null) => void;
+    refreshDisk: () => void;
+    scanLegacy: () => void;
+    migrateLegacy: (id: string) => void;
+    autoMix: (action: 'measure' | 'recommend' | 'compare') => void;
   };
 }
 
@@ -69,6 +87,50 @@ const STYLES = {
   funk: 'Funk · 律动',
   pop: 'Pop · 流行',
 } as const;
+
+const learnLabels: Record<LearnTarget, string> = {
+  tone: 'Tone · 亮度', warmth: 'Warmth · 暖度', space: 'Space · 空间',
+  chorus: 'Chorus · 合唱', delay: 'Delay · 延迟', drive: 'Character · 失真',
+  dynamics: 'Dynamics · 动态', 'track-volume': '轨道音量', 'master-volume': '主音量',
+  'pad-kick': 'Pad · 底鼓', 'pad-snare': 'Pad · 军鼓', 'pad-hat': 'Pad · 踩镲',
+};
+
+function EffectRack({ track, actions, exporting }: Pick<StudioViewProps, 'actions' | 'exporting'> & { track: Track }) {
+  const effects = effectiveEffects(track);
+  const macros = [
+    ['tone', 'Tone · 亮度', effects.tone],
+    ['space', 'Space · 空间', Math.min(1, Math.max(track.reverb / .68, effects.delay / .52))],
+    ['drive', 'Character · 质感', effects.drive],
+    ['dynamics', 'Dynamics · 动态', effects.dynamics],
+  ] as const;
+  return <section className="panel effect-rack" aria-label="音色效果">
+    <div className="panel-line"><h2>{track.name} · 音色效果</h2>
+      <button className="button small" aria-pressed={Boolean(track.locked)}
+        onClick={() => actions.changeTrack(track.id, { locked: !track.locked })}>{track.locked ? '解锁轨道' : '锁定轨道'}</button>
+    </div>
+    <div className="effect-controls">
+      {macros.map(([key, label, value]) => <label key={key}>{label}<output>{Math.round(value * 100)}%</output>
+        <input type="range" min={0} max={100} value={Math.round(value * 100)} disabled={track.locked}
+          aria-label={label} onChange={event => actions.setMacro(track.id, key, Number(event.target.value) / 100)} />
+      </label>)}
+    </div>
+    <details className="advanced-effects"><summary>高级效果</summary>
+      <div className="effect-controls">
+        {(['warmth', 'delay', 'chorus'] as const).map(key => <label key={key}>{learnLabels[key]}
+          <input type="range" min={0} max={100} value={Math.round(effects[key] * 100)} disabled={track.locked}
+            aria-label={learnLabels[key]} onChange={event => actions.setMacro(track.id, key, Number(event.target.value) / 100)} />
+        </label>)}
+      </div>
+    </details>
+    <div className="mix-command-row">
+      <button className="button" disabled={exporting} onClick={() => actions.autoMix('measure')}>测量电平</button>
+      <button className="button" disabled={exporting} onClick={() => actions.autoMix('recommend')}>建议混音</button>
+      <button className="button" disabled={exporting} onClick={() => actions.autoMix('compare')}>A/B 混音</button>
+      <button className="button" disabled={exporting} onClick={() => actions.exportFile('stem')}>导出分轨</button>
+      <button className="button director-primary" disabled={exporting} onClick={() => actions.exportFile('ai')}>导出 AI 创作包</button>
+    </div>
+  </section>;
+}
 
 function trackColor(track: Track) {
   return { '--track': track.color } as CSSProperties;
@@ -298,10 +360,16 @@ function guideSeen() {
 
 export function StudioView(props: StudioViewProps) {
   const { project, projects, trackId, position, mode, countingIn, metronome, countIn, devices, deviceId, midiStatus,
-    midiSignal, currentNotes, recordingNotes, message, exporting, canUndo, canRedo, actions } = props;
+    midiSignal, currentNotes, recordingNotes, message, exporting, saveState, legacy, learning, bindings, canUndo, canRedo, actions } = props;
   const [guide, setGuide] = useState(() => !guideSeen());
   const [showKeys, setShowKeys] = useState(false);
   const [style, setStyle] = useState<keyof typeof STYLES>('chill');
+  const [view, setView] = useState<'play' | 'compose' | 'mix'>('compose');
+  const [director, setDirector] = useState(false);
+  const [learnTarget, setLearnTarget] = useState<LearnTarget>('tone');
+  const [favorites, setFavorites] = useState<string[]>(() => {
+    try { return JSON.parse(localStorage.getItem('midi-studio.favorite-presets') || '[]'); } catch { return []; }
+  });
   const fileInput = useRef<HTMLInputElement>(null);
   const track = project.tracks.find(item => item.id === trackId) || project.tracks[0];
   const bars = Math.max(8, Math.ceil(Math.max(projectEnd(project), project.loop.enabled ? project.loop.end : 0, position) / BAR));
@@ -312,6 +380,13 @@ export function StudioView(props: StudioViewProps) {
   function hideGuide() {
     setGuide(false);
     try { localStorage.setItem('midi-sketch-studio.guide', 'seen'); } catch { /* The guide can reopen if storage is unavailable. */ }
+  }
+
+  function favorite() {
+    if (!track.preset) return;
+    const next = favorites.includes(track.preset) ? favorites.filter(id => id !== track.preset) : [...favorites, track.preset];
+    setFavorites(next);
+    try { localStorage.setItem('midi-studio.favorite-presets', JSON.stringify(next)); } catch { /* Keep changes for this session. */ }
   }
 
   return <div className="studio-shell">
@@ -329,6 +404,11 @@ export function StudioView(props: StudioViewProps) {
             <div className="menu-divider" />
             <button onClick={() => { actions.demo('chill'); close(); }}>打开 Lo-fi 示例</button>
             <button onClick={() => { actions.demo('funk'); close(); }}>打开 Funk 示例</button>
+            <div className="menu-divider" />
+            <button onClick={() => { actions.refreshDisk(); close(); }}>从磁盘刷新</button>
+            <button onClick={actions.scanLegacy}>查找 V1 浏览器工程</button>
+            {legacy && (legacy.length ? legacy.map(item => <button key={item.id} type="button"
+              onClick={() => { actions.migrateLegacy(item.id); close(); }}>复制 {item.name} 到工作盘</button>) : <p className="subtle">未发现此浏览器的 V1 工程</p>)}
           </>}
         </Menu>
       </div>
@@ -346,10 +426,20 @@ export function StudioView(props: StudioViewProps) {
             <button disabled={exporting} onClick={() => { actions.exportFile('midi'); close(); }}>导出 MIDI</button>
             <button disabled={exporting} onClick={() => { actions.exportFile('wav'); close(); }}>导出 WAV</button>
             <button disabled={exporting} onClick={() => { actions.exportFile('project'); close(); }}>备份工程</button>
+            <button disabled={exporting} onClick={() => { actions.exportFile('stem'); close(); }}>保存分轨 WAV</button>
+            <button disabled={exporting} onClick={() => { actions.exportFile('ai'); close(); }}>保存 AI 创作包</button>
           </>}
         </Menu>
       </div>
     </header>
+    <nav className="studio-views" aria-label="工作视图">
+      {([['play', 'Play · 弹奏'], ['compose', 'Compose · 编曲'], ['mix', 'Mix & Export · 混音导出']] as const).map(([id, label]) =>
+        <button key={id} className="view-button" aria-pressed={view === id} onClick={() => {
+          setView(id);
+          setDirector(false);
+        }}>{label}</button>)}
+      <button className="button director-launch" aria-expanded={director} onClick={() => { setView('compose'); setDirector(!director); }}>Music Director</button>
+    </nav>
 
     <div className="transport" aria-label="传输控制">
       <div className="transport-group transport-buttons">
@@ -383,7 +473,7 @@ export function StudioView(props: StudioViewProps) {
       </div>
     </div>
 
-    <main className="workspace">
+    <main className={'workspace studio-view-' + view}>
       <aside className="sidebar">
         <section className="panel device-panel" aria-label="控制器">
           <div className="panel-line"><div className="panel-title"><h2>MIDI 输入</h2></div><span className={'device-light' + (connected ? ' active' : '')} aria-hidden="true" /></div>
@@ -404,6 +494,15 @@ export function StudioView(props: StudioViewProps) {
               <button className="button" onClick={actions.testSound}>测试声音</button>
             </div>
             <button className="button screen-toggle" aria-expanded={showKeys} onClick={() => setShowKeys(value => !value)}><Icon type="keyboard" />屏幕琴键</button>
+            <details className="learn-menu">
+              <summary>MIDI Learn</summary>
+              <select aria-label="MIDI 学习目标" value={learnTarget} onChange={event => setLearnTarget(event.target.value as LearnTarget)}>
+                {Object.entries(learnLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+              </select>
+              <button className="button" onClick={() => actions.learn(learning ? null : learnTarget)}>{learning ? '取消绑定' : '开始绑定'}</button>
+              {learning && <p>请{learning.startsWith('pad-') ? '按一下打击垫' : '转动想绑定的旋钮'}。</p>}
+              <ul>{Object.entries(bindings).map(([key, value]) => <li key={key}>{key} · {learnLabels[value]}</li>)}</ul>
+            </details>
           </div>
         </section>
 
@@ -417,7 +516,7 @@ export function StudioView(props: StudioViewProps) {
               style={trackColor(item)} aria-pressed={item.id === track.id}
               onClick={() => actions.selectTrack(item.id)}>
               <span className="track-index" aria-hidden="true">{index + 1}</span>
-              <span><strong>{item.name}</strong><small>{INSTRUMENTS[item.instrument].name}</small></span>
+              <span><strong>{item.name}{item.locked ? ' · 锁定' : ''}</strong><small>{presetById(item.preset)?.label ?? INSTRUMENTS[item.instrument].name}</small></span>
               <span className="track-dot" aria-hidden="true" />
             </button>)}
           </div>
@@ -426,11 +525,21 @@ export function StudioView(props: StudioViewProps) {
         <section className="panel sound-panel" style={trackColor(track)} aria-label="轨道音色与伴奏">
           <div className="panel-line"><div className="panel-title"><span className="track-dot" /><h2>轨道音色</h2></div></div>
           <div className="sound-content">
+            <div className="studio-preset-row">
+              <select aria-label="乐器预设" value={track.preset || ''} disabled={track.locked}
+                onChange={event => actions.selectPreset(track.id, event.target.value)}>
+                <option value="">选择音色预设</option>
+                {[...instrumentPresets].sort((a, b) => Number(favorites.includes(b.id)) - Number(favorites.includes(a.id))).map(item =>
+                  <option key={item.id} value={item.id}>{favorites.includes(item.id) ? '★ ' : ''}{item.label}</option>)}
+              </select>
+              <button className="button icon" aria-label="收藏音色" disabled={!track.preset} aria-pressed={Boolean(track.preset && favorites.includes(track.preset))} onClick={favorite}>☆</button>
+            </div>
             <label className="visually-hidden" htmlFor="track-instrument">轨道音色</label>
-            <select id="track-instrument" value={track.instrument} onChange={event => actions.changeTrack(track.id, { instrument: event.target.value as Instrument })}>
+            <select id="track-instrument" value={track.instrument} disabled={track.locked}
+              onChange={event => actions.changeTrack(track.id, { instrument: event.target.value as Instrument, preset: undefined, effects: undefined })}>
               {Object.entries(INSTRUMENTS).map(([id, sound]) => <option key={id} value={id}>{sound.name}</option>)}
             </select>
-            <p>{INSTRUMENTS[track.instrument].detail}</p>
+            <p>{presetById(track.preset)?.description ?? INSTRUMENTS[track.instrument].detail}</p>
             <label className="accompany-label" htmlFor="accompany-style">曲风预设</label>
             <div className="accompany-controls">
               <select id="accompany-style" value={style} onChange={event => setStyle(event.target.value as keyof typeof STYLES)}>
@@ -446,12 +555,22 @@ export function StudioView(props: StudioViewProps) {
       </aside>
 
       <div className="main-editors">
-        <Arrangement project={project} trackId={track.id} position={position} bars={bars} actions={actions} />
-        <PianoRoll key={track.id} track={track} position={position} bars={bars}
-          currentNotes={currentNotes} recordingNotes={recordingNotes} locked={mode === 'recording'}
+        {view === 'compose' && <Arrangement project={project} trackId={track.id} position={position} bars={bars} actions={actions} />}
+        {view === 'compose' && <PianoRoll key={track.id} track={track} position={position} bars={bars}
+          currentNotes={currentNotes} recordingNotes={recordingNotes} locked={mode === 'recording' || Boolean(track.locked)}
           setNotes={notes => actions.replaceNotes(track.id, notes)} seek={actions.seek} audition={actions.audition} />
+        }
+        {view === 'play' && <section className="panel play-room">
+          <div><p>正在监听</p><h2>{presetById(track.preset)?.label ?? INSTRUMENTS[track.instrument].name}</h2>
+            <span>{track.name} · {midiSignal}</span></div>
+          <button className="button director-primary" onClick={actions.testSound}>试听所选音色</button>
+        </section>}
+        {view !== 'compose' && <EffectRack track={track} actions={actions} exporting={exporting} />}
         <Mixer project={project} trackId={track.id} peak={props.peak} actions={actions} />
       </div>
+
+      {director && <DirectorPanel key={project.id} project={project} trackId={track.id}
+        apply={actions.applyDirector} audition={actions.auditionProject} demo={actions.directorDemo} close={() => setDirector(false)} />}
 
       {guide && <section className="panel quick-start" aria-label="首次启动引导">
         <div className="panel-line"><div className="panel-title"><h2>三步开始</h2></div>
@@ -463,8 +582,9 @@ export function StudioView(props: StudioViewProps) {
         </ol>
         <div className="guide-footer"><span>空格 播放 / 暂停 · R 录制 · Ctrl+Z 撤销</span><button className="button small" onClick={hideGuide}>开始创作</button></div>
       </section>}
-      {showKeys && <ScreenKeyboard instrument={track.instrument} currentNotes={currentNotes} audition={actions.audition} close={() => setShowKeys(false)} />}
+      {(showKeys || view === 'play') && <ScreenKeyboard instrument={track.instrument} currentNotes={currentNotes} audition={actions.audition}
+        close={() => { setShowKeys(false); if (view === 'play') setView('compose'); }} />}
     </main>
-    <footer className="statusbar"><span role="status" aria-live="polite">{message || '就绪'}</span><span>本地工程 · 自动保存</span></footer>
+    <footer className="statusbar"><span role="status" aria-live="polite">{message || '就绪'}</span><span>{saveState}</span></footer>
   </div>;
 }
